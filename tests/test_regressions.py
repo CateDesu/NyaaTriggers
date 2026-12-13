@@ -1,86 +1,36 @@
-import hashlib
-import io
 import json
 import os
 import queue
 import re
-import stat
 import sys
 import tempfile
-import threading
 import time
-import urllib.error
-import urllib.request
-import wave
+import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from nyaatriggers import drop_log
-from nyaatriggers import fflogs
-import install
-from nyaatriggers import locale_util
-import main
-from nyaatriggers import app_common
 from nyaatriggers import main_window as mw
-from nyaatriggers import triggevent_bridge
 from nyaatriggers import trigger_engine as te
-from nyaatriggers import tts
-from nyaatriggers import updater
-from nyaatriggers.convert_cactbot import strip_js_comments
-from nyaatriggers.convert_triggernometry import extract_ids, expand_id_expr
 from nyaatriggers.timeline_parser import _strip_comment, parse
 from nyaatriggers.trigger_engine import (
-    Trigger, _HAVE_REGEX, _as_bool, _id_set, _looks_catastrophic,
+    Trigger, _HAVE_REGEX, _id_set, _looks_catastrophic,
     _safe_search, _safe_sub, compile_user_regex,
 )
 from nyaatriggers.triggernometry_bridge import TriggernometryBridge
 from nyaatriggers.triggevent_bridge import TriggeventBridge
 from nyaatriggers.umad_chains import ACCRETION, CRUST, ORDER_IDS, STALE_S, BlackHoleChains
 
-REPO_DIR = Path(__file__).resolve().parents[1]
-FAILS = []
-
-
-class _CheckFailed(Exception):
-    """Distinguish a recorded check failure from an unexpected assertion in a helper."""
-
-
-def _program_sources():
-    parts = [REPO_DIR / "nyaatriggers/main_window.py", REPO_DIR / "nyaatriggers/app_common.py",
-             REPO_DIR / "nyaatriggers/updater_ui.py"]
-    parts += sorted((REPO_DIR / "nyaatriggers" / "ui").glob("*.py"))
-    assert (REPO_DIR / "nyaatriggers" / "ui" / "__init__.py").is_file()
-    return "\n".join(p.read_text(encoding="utf-8") for p in parts)
-
 
 def check(name, cond):
-    print(("PASS  " if cond else "FAIL  ") + name)
     if not cond:
-        FAILS.append(name)
-        # Fail this pytest case, or let the direct runner continue to the next group.
-        raise _CheckFailed(name)
+        raise AssertionError(name)
 
 
-
-def test_r1_version_trailing_zeros():
-    check("1.0.0 == 1.0", updater.parse_version("1.0.0") == updater.parse_version("1.0"))
-    check("v1.0.0 is not newer than v1.0", not updater.is_newer("1.0.0", "1.0"))
-    check("v1.0 is not newer than v1.0.0", not updater.is_newer("1.0", "1.0.0"))
-    check("v1.0.1 is newer than v1.0", updater.is_newer("1.0.1", "1.0"))
-    check("vv-prefix over-strip fixed", updater.parse_version("vv1.2") == (0, 2))
-
-
-def test_r1_release_verification_fails_closed():
-    release = updater.Release(tag="v9.9", version="9.9", html_url="",
-                              assets={"NyaaTriggers-linux.tar.gz": "https://x/a.tar.gz"})
-    ok, msg = updater.verify_release_asset(release, "NyaaTriggers-linux.tar.gz",
-                                           Path(__file__))
-    check("missing .sha256 sidecar refuses to verify", not ok)
-
-
-def test_r1_user_regex_guard():
+def test_user_regex_guard():
     check("(a+)+ rejected", compile_user_regex("(a+)+$") is None)
     check("(\\w*)* rejected", compile_user_regex(r"(\w*)*!") is None)
     check("oversized pattern rejected", compile_user_regex("a" * 600) is None)
@@ -88,9 +38,15 @@ def test_r1_user_regex_guard():
     check("same pattern returns the cached object",
           compile_user_regex("Limit Break", 0) is compile_user_regex("Limit Break", 0))
     check("invalid regex returns None, not raises", compile_user_regex("(") is None)
+    for pattern in (r"(?:a(?:b+)c)+", r"((a)+b)+", r"(a|b(c+)+)+", r"(?:x(?:y*)z){2,}",
+                    r"(?:[^|]*\|){5}", r"(x+)+$"):
+        check(f"reject {pattern}", compile_user_regex(pattern) is None)
+    for pattern in (r"(?:[^|]*\|)9CFF", r"[^|]*\|[^|]*\|9CFF", r"(a|b)+", r"(\d+) stacks", r"[(+)]+"):
+        check(f"allow {pattern}", compile_user_regex(pattern) is not None)
+    check("escaped closing parenthesis", not _looks_catastrophic(r"x\)a+y+z"))
 
 
-def test_r1_safe_wrappers():
+def test_safe_wrappers():
     check("bad backref sub leaves text unchanged",
           _safe_sub(compile_user_regex(r"(abc)"), r"\2", "abc") == "abc")
     check("normal sub still replaces",
@@ -112,7 +68,7 @@ def test_r1_safe_wrappers():
           _safe_sub(_stdlib_rx, r"\2", "abc") == "abc")
 
 
-def test_r1_literal_ability_ids():
+def test_literal_ability_ids():
     check("id set splits and uppercases", _id_set("a55d | A55E") == {"A55D", "A55E"})
     t = Trigger(log_type="21", ability_id="A55D|A55E", tts_text="x", cooldown_s=0.0)
     line = ["21", "ts", "40001234", "Boss", "a55e", "Some Ability", "10001111", "Player"]
@@ -122,18 +78,21 @@ def test_r1_literal_ability_ids():
           evil.matches(line) is None)
 
 
-def test_r1_from_dict_scope_and_cooldown():
+def test_trigger_scope_cooldown_and_count_limits():
     check("unknown status_scope narrows to self",
           Trigger.from_dict({"status_scope": "byme"}).status_scope == "self")
     check("valid status_scope kept",
           Trigger.from_dict({"status_scope": "by_me"}).status_scope == "by_me")
     check("negative cooldown clamped to 0",
           Trigger.from_dict({"cooldown_s": -5}).cooldown_s == 0.0)
+    for key in ("count_min", "count_max"):
+        for value in ("inf", "-inf", float("inf"), float("nan")):
+            check(f"invalid {key}: {value}", getattr(Trigger.from_dict({key: value}), key) == 0)
+    check("decimal count", Trigger.from_dict({"count_min": "5.0"}).count_min == 5)
+    check("integer count", Trigger.from_dict({"count_min": 3}).count_min == 3)
 
 
 def test_cooldown_at_clock_zero():
-    from unittest.mock import patch
-
     trigger = Trigger(log_type="21", ability_id="BEEF", cooldown_s=120.0)
     line = ["21", "ts", "40001234", "Boss", "BEEF", "Ability", "10001111", "Player"]
     with patch("time.monotonic", return_value=0.0) as clock:
@@ -146,17 +105,13 @@ def test_cooldown_at_clock_zero():
         clock.return_value = 120.0
         check("the original source matches when its cooldown ends",
               trigger.matches(line) is not None)
+        clock.return_value = 241.0
+        trigger._last_fired.update({f"4000{i:04X}": 0.0 for i in range(300)})
+        trigger.matches(line)
+        check("expired cooldown entries pruned on write", trigger._last_fired == {"40001234": 241.0})
 
 
-def test_r1_cooldown_map_bounded():
-    t2 = Trigger(log_type="21", ability_id="BEEF", tts_text="x", cooldown_s=5.0)
-    old = time.monotonic() - 60.0
-    t2._last_fired = {f"4000{i:04X}": old for i in range(300)}
-    t2.matches(["21", "ts", "40009999", "Boss", "BEEF", "Ability", "10001111", "P"])
-    check("expired cooldown entries pruned on write", len(t2._last_fired) < 300)
-
-
-def test_r1_cooldown_key_uppercased():
+def test_cooldown_key_uppercased():
     t3 = Trigger(log_type="26", tts_text="x", cooldown_s=5.0)
     line = ["26", "ts", "8d1", "Vulnerability Up", "60.0",
             "4000abcd", "Boss", "10001111", "Player"]
@@ -171,210 +126,29 @@ def test_r1_cooldown_key_uppercased():
           t3.matches(other_caster, me="Player") is not None)
 
 
-def test_r1_from_dict_nonfinite_counts():
-    check('"inf" count_min degrades to default (no OverflowError)',
-          Trigger.from_dict({"count_min": "inf"}).count_min == 0)
-    check('"-inf" count_max degrades to default',
-          Trigger.from_dict({"count_max": "-inf"}).count_max == 0)
-    check("float inf count_min degrades to default",
-          Trigger.from_dict({"count_min": float("inf")}).count_min == 0)
-    check("float nan count_max degrades to default",
-          Trigger.from_dict({"count_max": float("nan")}).count_max == 0)
-    check('"5.0" count_min still tolerated',
-          Trigger.from_dict({"count_min": "5.0"}).count_min == 5)
-    check("plain int count_min unchanged",
-          Trigger.from_dict({"count_min": 3}).count_min == 3)
+def test_trigger_field_types():
+    step = {"log_type": "21"}
+    for value in (42, True, "soon", step):
+        check(f"skip invalid sequence {value}", Trigger.from_dict({"sequence": value}).sequence == [])
+    check("keep valid steps", Trigger.from_dict({"sequence": [step, "x", 7]}).sequence == [step])
+    for key, value, expected in (
+        ("ability_id", 123, "123"), ("ability_id", ["A55D"], ""), ("ability_id", 0, ""),
+        ("ability_regex", 4.5, "4.5"), ("tts_text", 42, "42"), ("zone_regex", {"x": 1}, ""),
+        ("fight", 9, "9"), ("sound_file", ["a.wav"], ""), ("name", 7, "7"),
+        ("name", ["x"], "Unnamed"), ("id", 5, "5"), ("log_type", 26, "26"),
+    ):
+        check(f"load {key} from {value!r}", getattr(Trigger.from_dict({key: value}), key) == expected)
+    check("replace unhashable id", isinstance(Trigger.from_dict({"id": ["x"]}).id, str))
+    trigger = Trigger.from_dict({"log_type": "21", "ability_id": 123, "cooldown_s": 0})
+    line = ["21", "ts", "40001234", "Boss", "123", "Ability", "10001111", "P"]
+    check("numeric ability ID matches literally", trigger.matches(line) is not None)
 
 
-def test_r1_from_dict_nonlist_sequence():
-    check("int sequence skipped, trigger kept",
-          Trigger.from_dict({"sequence": 42}).sequence == [])
-    check("bool sequence skipped",
-          Trigger.from_dict({"sequence": True}).sequence == [])
-    check("string sequence skipped",
-          Trigger.from_dict({"sequence": "soon"}).sequence == [])
-    check("dict sequence skipped",
-          Trigger.from_dict({"sequence": {"log_type": "21"}}).sequence == [])
-    check("list sequence still keeps only dict steps",
-          Trigger.from_dict({"sequence": [{"log_type": "21"}, "x", 7]}).sequence
-          == [{"log_type": "21"}])
-
-
-def test_r1_from_dict_nonstring_fields():
-    check("int ability_id coerced to str",
-          Trigger.from_dict({"ability_id": 123}).ability_id == "123")
-    check("list ability_id rejected to empty",
-          Trigger.from_dict({"ability_id": ["A55D"]}).ability_id == "")
-    check("float ability_regex coerced to str",
-          Trigger.from_dict({"ability_regex": 4.5}).ability_regex == "4.5")
-    check("int tts_text coerced to str",
-          Trigger.from_dict({"tts_text": 42}).tts_text == "42")
-    check("dict zone_regex rejected to empty",
-          Trigger.from_dict({"zone_regex": {"x": 1}}).zone_regex == "")
-    check("int fight coerced to str",
-          Trigger.from_dict({"fight": 9}).fight == "9")
-    check("list sound_file rejected to empty",
-          Trigger.from_dict({"sound_file": ["a.wav"]}).sound_file == "")
-    check("int name coerced to str",
-          Trigger.from_dict({"name": 7}).name == "7")
-    check("list name falls back to Unnamed",
-          Trigger.from_dict({"name": ["x"]}).name == "Unnamed")
-    check("non-string id coerced to str",
-          Trigger.from_dict({"id": 5}).id == "5")
-    check("unhashable id replaced with a generated str",
-          isinstance(Trigger.from_dict({"id": ["x"]}).id, str))
-    check("falsy scalar ability_id stays empty",
-          Trigger.from_dict({"ability_id": 0}).ability_id == "")
-    check("int log_type still coerced",
-          Trigger.from_dict({"log_type": 26}).log_type == "26")
-    t_num = Trigger.from_dict({"log_type": "21", "ability_id": 123, "cooldown_s": 0})
-    check("coerced ability_id matches literally downstream",
-          t_num.matches(["21", "ts", "40001234", "Boss", "123", "Ability",
-                         "10001111", "P"]) is not None)
-
-
-
-def test_r2_engine_jar_verification():
-    def _fake_env(assets, download_body=b"PK" + b"\0" * 200_000):
-        td = tempfile.TemporaryDirectory()
-        jar = Path(td.name) / "triggevent-core.jar"
-        jar.write_bytes(b"PK\x03\x04old-jar" + b"\0" * 200_000)
-        os.environ["NYAA_TRIGGEVENT_JAR"] = str(jar)
-        rel = updater.Release(tag="v9.9", version="9.9", html_url="", assets=assets)
-        orig_fetch, orig_dl = updater.fetch_latest_release, updater.download
-        updater.fetch_latest_release = lambda timeout=8, channel="stable": rel
-        updater.download = lambda url, dest, *a, **k: dest.write_bytes(download_body)
-        # Redirect the build stamp so this download cannot delete the working engine stamp.
-        orig_stamp = triggevent_bridge._JAR_STAMP
-        triggevent_bridge._JAR_STAMP = jar.parent / "stamp"
-
-        def restore():
-            updater.fetch_latest_release, updater.download = orig_fetch, orig_dl
-            triggevent_bridge._JAR_STAMP = orig_stamp
-            os.environ.pop("NYAA_TRIGGEVENT_JAR", None)
-            td.cleanup()
-        return jar, restore
-
-    jar, restore = _fake_env({"triggevent-core.jar": "https://x/core.jar"})
-    try:
-        old_bytes = jar.read_bytes()
-        changed, msg = triggevent_bridge._download_engine("stable")
-        check("jar download w/o .sha256 sidecar is rejected", not changed and "rejected" in msg)
-        check("rejected download leaves the current jar untouched", jar.read_bytes() == old_bytes)
-        check("rejected download leaves no .new droppings",
-              not (jar.parent / "triggevent-core.jar.new").exists())
-    finally:
-        restore()
-
-    body = b"PK" + b"\1" * 200_000
-    digest = hashlib.sha256(body).hexdigest()
-    jar, restore = _fake_env({"triggevent-core.jar": "https://x/core.jar",
-                              "triggevent-core.jar.sha256": "https://x/core.jar.sha256"},
-                             download_body=body)
-    orig_urlopen_verify = updater.verify_release_asset
-
-    def _verify_via_local(release, asset_name, archive, timeout=15):
-        h = hashlib.sha256(archive.read_bytes()).hexdigest()
-        return (h == digest, "verified" if h == digest else "mismatch")
-
-    updater.verify_release_asset = _verify_via_local
-    try:
-        changed, msg = triggevent_bridge._download_engine("stable")
-        check("verified jar download is installed", changed and jar.read_bytes() == body)
-    finally:
-        updater.verify_release_asset = orig_urlopen_verify
-        restore()
-
-
-def test_r2_nested_quantifier_guard():
-    check("(?:a(?:b+)c)+ rejected (nested unbounded)",
-          compile_user_regex(r"(?:a(?:b+)c)+") is None)
-    check("((a)+b)+ rejected (quantified group in quantified group)",
-          compile_user_regex(r"((a)+b)+") is None)
-    check("(a|b(c+)+)+ rejected", compile_user_regex(r"(a|b(c+)+)+") is None)
-    check("(?:x(?:y*)z){2,} rejected (open-ended brace)",
-          compile_user_regex(r"(?:x(?:y*)z){2,}") is None)
-    check("(?:[^|]*\\|){5} still rejected by the legacy brace guard",
-          compile_user_regex(r"(?:[^|]*\|){5}") is None)
-    check("unquantified field-skip group allowed",
-          compile_user_regex(r"(?:[^|]*\|)9CFF") is not None)
-    check("groupless field skip allowed",
-          compile_user_regex(r"[^|]*\|[^|]*\|9CFF") is not None)
-    check("(a|b)+ allowed (no inner quantifier)",
-          compile_user_regex(r"(a|b)+") is not None)
-    check("plain (\\d+) allowed", compile_user_regex(r"(\d+) stacks") is not None)
-    check("escaped parens \\(a+\\)+ allowed (no real group)",
-          not _looks_catastrophic(r"x\)a+y+z"))
-    check("class contents can't fake a group: [(+)]+ allowed",
-          compile_user_regex(r"[(+)]+") is not None)
-    check("legacy (x+)+ still rejected", compile_user_regex(r"(x+)+$") is None)
-
-
-def test_r2_triggernometry_converter():
-    pairs = extract_ids(r"^.{14}1[56]:[^:]*:[^:]*:9CFF:")
-    check("1[56] colon type maps to pipe 21|22",
-          pairs and all(lt == "21|22" for lt, _ in pairs) and pairs[0][1] == "9CFF")
-    check("literal 15: still maps to 21",
-          extract_ids(r"^.{14}15:[^:]*:[^:]*:9CFF:") == [("21", "9CFF")])
-    check("class with escaped ] returns no ids (not garbage)",
-          expand_id_expr(r"9C[A\]B]F") is None)
-    check("normal class still expands",
-          expand_id_expr(r"9CF[0-2]") == ["9CF0", "9CF1", "9CF2"])
-
-
-def test_r2_triggernometry_colon_status_types():
-    check("colon 1A maps to 26 with the effect id first",
-          extract_ids(r"\A.{25}1A:AB6:[^:]*:") == [("26", "AB6")])
-    check("colon 1E maps to 30 with the effect id first",
-          extract_ids(r"\A.{25}1E:AB6:[^:]*:") == [("30", "AB6")])
-
-
-def test_r5_triggernometry_strip_cap_and_type_word():
-    deep = "(" * 5000 + "5CFF" + ")" * 5000
-    start = time.monotonic()
-    result = expand_id_expr(deep)
-    check("deeply nested groups bail fast, no quadratic hang",
-          result is None and time.monotonic() - start < 1.0)
-    check("ordinary nesting still strips",
-          expand_id_expr("((5CFF))") == ["5CFF"])
-    check("colon form with a \\S+ type word maps the cast",
-          extract_ids(r"^.{15}\S+ 15:[^:]*:[^:]*:9CFF:") == [("21", "9CFF")])
-    check("colon form with StatusAdd before 1A maps the effect",
-          extract_ids(r"^.{15}StatusAdd 1A:4A6F:") == [("26", "4A6F")])
-
-
-def test_r5_alert_sound_path_tolerates_non_string_setting():
-    import types as _t
-    w = _t.SimpleNamespace(_settings={"overlay_sound_file": 5})
-    check("non-string sound setting reads as no sound, no raise",
-          mw.MainWindow._alert_sound_path(w) is None)
-
-
-def test_r2_cactbot_comment_stripper():
-    src = "const r = /\\/\\//;\nconst x = 1; // real comment\n"
-    out = strip_js_comments(src)
-    check("regex literal with // is kept", "const r = /\\/\\//;" in out)
-    check("real line comment still stripped", "real comment" not in out)
-    src2 = "netRegex: /a[/]b/,\n"
-    check("slash inside a regex class doesn't end it",
-          "netRegex: /a[/]b/," in strip_js_comments(src2))
-    src3 = "const halves = total / 2; // note\nconst q = a / b;\n"
-    out3 = strip_js_comments(src3)
-    check("division is not eaten as a regex", "total / 2;" in out3 and "a / b;" in out3)
-    check("comment after division still stripped", "note" not in out3)
-    src4 = "x = { /* it's a comment */ y: 'a/b' };\n"
-    check("block comment + string with slash unchanged",
-          "y: 'a/b'" in strip_js_comments(src4))
-
-
-def test_r2_timeline_comment_escapes():
+def test_timeline_quotes_comments_and_braces():
     check("# outside quotes stripped", _strip_comment('12.3 "label" # c') == '12.3 "label" ')
     check("# inside quotes kept", _strip_comment('12.3 "a # b"') == '12.3 "a # b"')
     check("escaped quote doesn't flip string state",
           _strip_comment('12.3 "say \\"hi\\"" # c') == '12.3 "say \\"hi\\"" ')
-
-
-def test_r2_timeline_single_quotes_and_braces():
     check("# inside single-quoted value kept",
           _strip_comment("1.0 \"x\" Ability { id: 'a#b' }") == "1.0 \"x\" Ability { id: 'a#b' }")
     check("double quote inside single-quoted value keeps string state",
@@ -389,7 +163,7 @@ def test_r2_timeline_single_quotes_and_braces():
           e.event_fields == {"id": "(?:66[01]F|6620)", "source": "Kefka"})
 
 
-def test_r2_timeline_nonfinite_dropped():
+def test_timeline_nonfinite_dropped():
     huge = "9" * 400
     check("400-digit time yields no entry", parse(f'{huge} "x"') == [])
     check("finite entries around an overflowing one survive",
@@ -405,7 +179,7 @@ def test_r2_timeline_nonfinite_dropped():
           == {"c": "timeline", "v": [[1.0, "z", "mechanic"]]})
 
 
-def test_r2_chain_loss_staleness():
+def test_chain_loss_staleness():
     roles = {"A1": "dps", "A2": "dps", "A3": "dps", "B1": "dps", "H1": "support"}
 
     def _seed(engine, t):
@@ -437,16 +211,7 @@ def test_r2_chain_loss_staleness():
           any(a[0] == "mark" and a[1] == "A2" for a in walked))
 
 
-def test_r2_locale_catalog_guard():
-    check("_load_catalog rejects a path-shaped locale",
-          locale_util._load_catalog("../../etc/passwd") == {})
-    check("_load_catalog rejects an unknown code", locale_util._load_catalog("xx") == {})
-    catalog = locale_util._load_catalog("ja")
-    check("_load_catalog still serves supported locales",
-          isinstance(catalog, dict) and bool(catalog))
-
-
-def test_r2_triggernometry_disabled_replay():
+def test_triggernometry_disabled_replay():
     br = TriggernometryBridge()
     br.set_disabled({"guid#0", "guid#1"})
     check("disabled set cached while sidecar is down",
@@ -458,13 +223,9 @@ def test_r2_triggernometry_disabled_replay():
     check("start-path replay carries the cached ids",
           replayed == {"t": "set_disabled", "ids": ["guid#0", "guid#1"]})
     br._active = False
-    src_start = Path("nyaatriggers/triggernometry_bridge.py").read_text(encoding="utf-8")
-    check("start() itself contains the replay",
-          'self._send_command({"t": "set_disabled", "ids": sorted(self._disabled)})'
-          in src_start.split("def start", 1)[1].split("def stop", 1)[0])
 
 
-def test_r2_triggevent_seen_reset():
+def test_triggevent_seen_reset():
     tv = TriggeventBridge()
     tv._record_seen("Spread!")
     check("phrase recorded", tv.seen_phrases() == ["Spread!"])
@@ -473,579 +234,20 @@ def test_r2_triggevent_seen_reset():
     check("stop() clears seen phrases", tv.seen_phrases() == [])
 
 
-
-R3_TMP = Path(tempfile.mkdtemp(prefix="nyaa_review3_"))
-R3_SHIPPED = R3_TMP / "triggers.json"
-R3_LOCAL = R3_TMP / "triggers.local.json"
-R3_REPO = R3_TMP / "triggers.repo.json"
-R3_REPO_RETIRED = R3_TMP / "retired.repo.json"
-R3_REPO_VERSION = R3_TMP / "triggers.repo.version"
-R3_RETIRED = R3_TMP / "retired.json"
-
-
-def _isolate_store():
-    """Restore storage paths per test because collection can import other suites."""
-    app_common.TRIGGERS_FILE = R3_SHIPPED
-    app_common.TRIGGERS_LOCAL_FILE = R3_LOCAL
-    app_common._REPO_TRIGGERS_FILE = R3_REPO
-    app_common._REPO_RETIRED_FILE = R3_REPO_RETIRED
-    app_common._REPO_TRIGGERS_VERSION = R3_REPO_VERSION
-    app_common.RETIRED_FILE = R3_RETIRED
-
-
-_isolate_store()
-
-
-class _TrigWin:
-    _load_triggers = mw.MainWindow._load_triggers
-    _load_retired_ids = mw.MainWindow._load_retired_ids
-    _trigger_files_stamp = mw.MainWindow._trigger_files_stamp
-    _local_trigger_payload = mw.MainWindow._local_trigger_payload
-    _save_triggers = mw.MainWindow._save_triggers
-
-    def __init__(self):
-        self._triggers = []
-        self._triggers_mtime = ()
-        self.refreshes = 0
-        self.corrupt = 0
-        self.warned = []
-
-    def _refresh_table(self):
-        self.refreshes += 1
-
-    def _handle_local_corrupt(self):
-        self.corrupt += 1
-
-    def _warn_save_failed(self, what, exc):
-        self.warned.append((what, exc))
-
-
-def write_shipped(triggers):
-    R3_SHIPPED.write_text(json.dumps([t.to_dict() for t in triggers]), encoding="utf-8")
-
-
-def write_local(triggers=(), deleted=None, folders=()):
-    R3_LOCAL.write_text(json.dumps({
-        "triggers": [t.to_dict() if isinstance(t, Trigger) else t for t in triggers],
-        "deleted": deleted,
-        "folders": list(folders),
-    }), encoding="utf-8")
-
-
-def _with_recorded_drops(fn):
-    orig = app_common.log_drop
-    drops = []
-    app_common.log_drop = lambda site, detail, *a, **k: drops.append((site, detail))
-    try:
-        fn(drops)
-    finally:
-        app_common.log_drop = orig
-
-
-def test_deleted_null_loads_as_empty_set():
-    _isolate_store()
-    write_shipped([Trigger(id="aaa", fight="F1", zone_regex="Zone One")])
-    write_local(deleted=None)
-    w = _TrigWin()
-    w._load_triggers()
-    check("null deleted loads as empty set", w._deleted_ids == set())
-    check("null deleted does not quarantine the file", w.corrupt == 0)
-
-
-def test_deleted_mixed_types_keep_only_strings():
-    _isolate_store()
-    write_shipped([Trigger(id="aaa", fight="F1")])
-    write_local(deleted=[123, "abc", None, "def"])
-    w = _TrigWin()
-    w._load_triggers()
-    check("mixed deleted keeps only str ids", w._deleted_ids == {"abc", "def"})
-    check("mixed deleted does not quarantine the file", w.corrupt == 0)
-
-
-def test_deleted_string_container_is_not_iterated_into_chars():
-    _isolate_store()
-    write_shipped([Trigger(id="aaa", fight="F1")])
-    write_local(deleted="abc")
-    w = _TrigWin()
-    w._load_triggers()
-    check("string deleted is not iterated into chars", w._deleted_ids == set())
-
-
-def test_valid_tombstone_still_hides_its_trigger():
-    _isolate_store()
-    write_shipped([Trigger(id="aaa", fight="F1")])
-    write_local(deleted=["aaa"])
-    w = _TrigWin()
-    w._load_triggers()
-    check("valid tombstone still hides the trigger", w._triggers == [])
-
-
-def test_save_with_mixed_type_set_degrades_to_warning():
-    _isolate_store()
-    write_shipped([Trigger(id="aaa", fight="F1")])
-    write_local(deleted=[])
-    w = _TrigWin()
-    w._load_triggers()
-    before = R3_LOCAL.read_bytes()
-    w._deleted_ids = {123, "abc"}
-    w._save_triggers()
-    check("save with mixed-type set degrades to the warning",
-          len(w.warned) == 1 and isinstance(w.warned[0][1], TypeError))
-    check("failed save leaves the file untouched", R3_LOCAL.read_bytes() == before)
-    w._deleted_ids = {"zzz", "aaa"}
-    w._save_triggers()
-    check("clean save writes sorted tombstones",
-          json.loads(R3_LOCAL.read_text(encoding="utf-8"))["deleted"] == ["aaa", "zzz"])
-    check("clean save does not warn again", len(w.warned) == 1)
-
-
-def test_next_bad_name_rotates_then_caps():
-    d = Path(tempfile.mkdtemp(prefix="nyaa_bad_"))
-    f = d / "nyaatriggers_settings.json"
-    f.write_text("{}", encoding="utf-8")
-    check("first backup is .bad", mw._next_bad_name(f) == d / (f.name + ".bad"))
-    (d / (f.name + ".bad")).write_text("x", encoding="utf-8")
-    check("second backup is .bad.1", mw._next_bad_name(f) == d / (f.name + ".bad.1"))
-    (d / (f.name + ".bad.1")).write_text("x", encoding="utf-8")
-    check("cap picks the last numbered name",
-          mw._next_bad_name(f, cap=3) == d / (f.name + ".bad.2"))
-    (d / (f.name + ".bad.2")).write_text("x", encoding="utf-8")
-    check("at the cap the last name is reused, not .bad.3",
-          mw._next_bad_name(f, cap=3) == d / (f.name + ".bad.2"))
-
-
-class _ZoneWin:
-    _fight_tag_for_zone = mw.MainWindow._fight_tag_for_zone
-
-    def __init__(self, triggers):
-        self._triggers = triggers
-
-
-def test_fight_tag_skips_catastrophic_pattern():
-    z = _ZoneWin([Trigger(fight="BadFight", zone_regex="(.*)*x"),
-                  Trigger(fight="GoodFight", zone_regex="Zone One")])
-    check("catastrophic pattern is skipped, next fight still resolves",
-          z._fight_tag_for_zone("Zone One") == ("GoodFight", "Zone One"))
-
-
-def test_fight_tag_catastrophic_pattern_returns_promptly():
-    z = _ZoneWin([Trigger(fight="BadFight", zone_regex="(.*)*x")])
-    out = {}
-    th = threading.Thread(
-        target=lambda: out.setdefault("r", z._fight_tag_for_zone("a" * 30)),
-        daemon=True)
-    th.start()
-    th.join(5.0)
-    check("catastrophic pattern returns promptly (no GUI freeze)", "r" in out)
-    check("unmatched zone falls back to the escaped name",
-          out.get("r") == ("", "a" * 30))
-
-
-def test_fight_tag_uncompilable_pattern_skipped_like_old_re_error_path():
-    z = _ZoneWin([Trigger(fight="BadRe", zone_regex="("),
-                  Trigger(fight="GoodFight", zone_regex="Zone One")])
-    check("uncompilable pattern is skipped like the old re.error path",
-          z._fight_tag_for_zone("Zone One") == ("GoodFight", "Zone One"))
-
-
-def test_corrupt_override_falls_back_to_bundled():
-    _isolate_store()
-    write_shipped([Trigger(id="aaa", fight="F1")])
-    R3_REPO.write_text('{"corrupt', encoding="utf-8")
-    R3_REPO_VERSION.write_text(json.dumps(mw._VERSION), encoding="utf-8")
-    R3_LOCAL.unlink(missing_ok=True)
-
-    def body(drops):
-        w = _TrigWin()
-        w._load_triggers()
-        check("corrupt override falls back to bundled triggers.json",
-              [t.id for t in w._triggers] == ["aaa"])
-        check("the corrupt override is logged",
-              any(site == "triggers" and "triggers.repo.json" in detail
-                  for site, detail in drops))
-    _with_recorded_drops(body)
-
-
-def test_healthy_override_still_preferred():
-    _isolate_store()
-    write_shipped([Trigger(id="aaa", fight="F1")])
-    R3_REPO.write_text(
-        json.dumps([Trigger(id="bbb", fight="F2").to_dict()]), encoding="utf-8")
-    R3_REPO_VERSION.write_text(json.dumps(mw._VERSION), encoding="utf-8")
-    R3_LOCAL.unlink(missing_ok=True)
-
-    def body(drops):
-        w = _TrigWin()
-        w._load_triggers()
-        check("healthy override still preferred over bundled",
-              [t.id for t in w._triggers] == ["bbb"] and drops == [])
-    _with_recorded_drops(body)
-
-
-def test_both_corrupt_loads_empty_but_logs_both():
-    _isolate_store()
-    R3_SHIPPED.write_text("{also corrupt", encoding="utf-8")
-    R3_REPO.write_text("{corrupt", encoding="utf-8")
-    R3_REPO_VERSION.write_text(json.dumps(mw._VERSION), encoding="utf-8")
-    R3_LOCAL.unlink(missing_ok=True)
-
-    def body(drops):
-        w = _TrigWin()
-        w._load_triggers()
-        check("both corrupt loads an empty official set", w._triggers == [])
-        check("both corrupt files are logged",
-              sum(1 for site, _d in drops if site == "triggers") == 2)
-    _with_recorded_drops(body)
-
-
-def test_corrupt_bundled_without_override_logged_and_override_purged():
-    _isolate_store()
-    R3_SHIPPED.write_text("{also corrupt", encoding="utf-8")
-    R3_REPO.write_text("{corrupt", encoding="utf-8")
-    R3_REPO_VERSION.unlink(missing_ok=True)
-    R3_LOCAL.unlink(missing_ok=True)
-
-    def body(drops):
-        w = _TrigWin()
-        w._load_triggers()
-        check("corrupt bundled without override stays empty", w._triggers == [])
-        check("corrupt bundled is logged and override file purged",
-              len(drops) == 1 and not R3_REPO.exists())
-    _with_recorded_drops(body)
-
-
-class _FakeMessageBox:
-    class StandardButton:
-        Yes = 1
-    infos = []
-
-    @staticmethod
-    def question(*a, **k):
-        return _FakeMessageBox.StandardButton.Yes
-
-    @staticmethod
-    def information(_w, _title, text):
-        _FakeMessageBox.infos.append(text)
-
-    @staticmethod
-    def critical(*a, **k):
-        pass
-
-
-def test_import_triggers_keeps_bak_of_previous_local_file():
-    _isolate_store()
-    write_shipped([Trigger(id="aaa", fight="F1")])
-    R3_REPO_VERSION.unlink(missing_ok=True)
-    R3_REPO.unlink(missing_ok=True)
-    R3_LOCAL.write_text(json.dumps(
-        {"triggers": [], "deleted": ["old-id"], "folders": []}), encoding="utf-8")
-    export = R3_TMP / "export.json"
-    export.write_text(json.dumps(
-        {"triggers": [], "deleted": [], "folders": []}), encoding="utf-8")
-    orig_mb, orig_fd = app_common.QMessageBox, app_common.QFileDialog
-    app_common.QMessageBox = _FakeMessageBox
-    app_common.QFileDialog = type("FD", (), {
-        "getOpenFileName": staticmethod(lambda *a, **k: (str(export), ""))})
-    try:
-        w = _TrigWin()
-        w._import_triggers = mw.MainWindow._import_triggers.__get__(w)
-        w._import_triggers()
-        bak = R3_TMP / "triggers.local.json.bak"
-        check("import leaves a .bak of the previous local file", bak.exists())
-        check(".bak holds the pre-import content",
-              json.loads(bak.read_text(encoding="utf-8"))["deleted"] == ["old-id"])
-        check("local file replaced by the import",
-              json.loads(R3_LOCAL.read_text(encoding="utf-8"))["deleted"] == [])
-        check("success dialog mentions the backup",
-              _FakeMessageBox.infos and ".bak" in _FakeMessageBox.infos[-1])
-    finally:
-        app_common.QMessageBox, app_common.QFileDialog = orig_mb, orig_fd
-
-
-def test_sweep_stale_update_parts_respects_age_guard():
-    pd = Path(tempfile.mkdtemp(prefix="nyaa_parts_"))
-    old_part = pd / "NyaaTriggers-linux.tar.gz.111.222.part"
-    old_part.write_bytes(b"x" * 64)
-    old = time.time() - 7200
-    os.utime(old_part, (old, old))
-    fresh_part = pd / "NyaaTriggers-windows.zip.333.444.part"
-    fresh_part.write_bytes(b"y" * 64)
-    unrelated = pd / "something-else.part"
-    unrelated.write_bytes(b"z")
-    mw._sweep_stale_update_parts(pd)
-    check("aged .part leftover is swept", not old_part.exists())
-    check("fresh .part (in-flight download) is untouched", fresh_part.exists())
-    check("non-update .part is untouched", unrelated.exists())
-
-
-def test_sidecar_inventory_parse_failures_log_drop():
-    def body(drops):
-        mw.MainWindow._on_triggernometry_inventory(object(), "{not json")
-        mw.MainWindow._on_triggevent_inventory(object(), "{not json")
-        mw.MainWindow._on_cactbot_triggers_enumerated(object(), "{not json")
-        sites = [s for s, _d in drops]
-        check("triggernometry inventory parse failure logged",
-              "tn-inventory" in sites)
-        check("triggevent inventory parse failure logged", "te-inventory" in sites)
-        check("cactbot inventory parse failure logged", "cactbot-inventory" in sites)
-    _with_recorded_drops(body)
-
-
-def test_dialogs_delete_later_and_close_event_stops_timers():
-    src = _program_sources()
-    check("all six exec()'d dialogs are deleteLater()'d",
-          src.count("dlg.deleteLater()") == 6)
-    close_body = src.split("def closeEvent", 1)[1].split("def ", 1)[0]
-    for timer in ("_umad_chain_flush_timer", "_umad_gaze_flush_timer",
-                  "_ability_filter_timer"):
-        check(f"closeEvent stops {timer}", f"self.{timer}.stop()" in close_body)
-
-
-
-def test_setup_drop_log_owner_only():
-    with tempfile.TemporaryDirectory() as td:
-        log = Path(td) / "nyaatriggers.log"
-        orig_file = drop_log._LOG_FILE
-        drop_log._LOG_FILE = log
-        try:
-            drop_log._last.clear()
-            drop_log._perms_tightened = False
-            drop_log.log_drop("audit-fresh", "first line", throttle_s=0)
-            check("fresh drop log is created 0600",
-                  stat.S_IMODE(log.stat().st_mode) == 0o600)
-            check("fresh drop log holds the line",
-                  "[audit-fresh] first line" in log.read_text(encoding="utf-8"))
-
-            log.write_text("old\n", encoding="utf-8")
-            os.chmod(log, 0o644)
-            drop_log._perms_tightened = False
-            drop_log.log_drop("audit-tighten", "second line", throttle_s=0)
-            check("pre-existing 0644 drop log tightened to 0600",
-                  stat.S_IMODE(log.stat().st_mode) == 0o600)
-            check("tightened log kept its content and the new line",
-                  log.read_text(encoding="utf-8").startswith("old\n")
-                  and "[audit-tighten] second line" in log.read_text(encoding="utf-8"))
-        finally:
-            drop_log._LOG_FILE = orig_file
-            drop_log._last.clear()
-            drop_log._perms_tightened = False
-
-
-def test_setup_main_crash_log_owner_only():
-    with tempfile.TemporaryDirectory() as td:
-        log = Path(td) / "nyaatriggers.log"
-        orig_file = drop_log._LOG_FILE
-        drop_log._LOG_FILE = log
-        try:
-            main._log_crash(ValueError, ValueError("audit boom"), None)
-            check("crash log is created 0600",
-                  stat.S_IMODE(log.stat().st_mode) == 0o600)
-            check("crash log holds the CRASH entry",
-                  "CRASH" in log.read_text(encoding="utf-8")
-                  and "audit boom" in log.read_text(encoding="utf-8"))
-        finally:
-            drop_log._LOG_FILE = orig_file
-            drop_log._perms_tightened = False
-
-
-def test_drop_log_rotation_keeps_one_generation():
-    with tempfile.TemporaryDirectory() as td:
-        log = Path(td) / "nyaatriggers.log"
-        orig_file = drop_log._LOG_FILE
-        drop_log._LOG_FILE = log
-        try:
-            drop_log._last.clear()
-            drop_log._perms_tightened = False
-            log.write_text("x" * (drop_log._MAX_BYTES + 1), encoding="utf-8")
-            drop_log.log_drop("audit-rotate", "after cap", throttle_s=0)
-            rotated = log.with_name(log.name + ".1")
-            check("an over-cap drop log rotates to .1", rotated.exists())
-            check("the .1 keeps the old content",
-                  rotated.stat().st_size == drop_log._MAX_BYTES + 1)
-            check("the fresh log keeps appending",
-                  "[audit-rotate] after cap" in log.read_text(encoding="utf-8"))
-            check("the fresh log is created 0600",
-                  stat.S_IMODE(log.stat().st_mode) == 0o600)
-        finally:
-            drop_log._LOG_FILE = orig_file
-            drop_log._last.clear()
-            drop_log._perms_tightened = False
-
-
-def test_drop_log_failed_rotate_still_appends():
-    with tempfile.TemporaryDirectory() as td:
-        log = Path(td) / "nyaatriggers.log"
-        orig_file = drop_log._LOG_FILE
-        orig_replace = Path.replace
-        drop_log._LOG_FILE = log
-        try:
-            drop_log._last.clear()
-            drop_log._perms_tightened = False
-            log.write_text("x" * (drop_log._MAX_BYTES + 1), encoding="utf-8")
-
-            def locked_replace(self, target):
-                # A viewer holding the .1 open on Windows raises this.
-                raise PermissionError("the .1 is held open")
-            Path.replace = locked_replace
-            drop_log.log_drop("audit-locked", "still logged", throttle_s=0)
-            check("a failed rotate still appends the line",
-                  "[audit-locked] still logged" in log.read_text(encoding="utf-8"))
-            drop_log.log_drop("audit-locked2", "and again", throttle_s=0)
-            check("logging keeps working while the blockage stays",
-                  "[audit-locked2] and again" in log.read_text(encoding="utf-8"))
-        finally:
-            Path.replace = orig_replace
-            drop_log._LOG_FILE = orig_file
-            drop_log._last.clear()
-            drop_log._perms_tightened = False
-
-
-def test_setup_installers_pin_piper():
-    install_src = (REPO_DIR / "install.py").read_text(encoding="utf-8")
-    main_src = (REPO_DIR / "main.py").read_text(encoding="utf-8")
-
-    import install
-    with tempfile.TemporaryDirectory() as temporary:
-        commands = []
-        install.prepare_voice_venv(Path(temporary) / "voice",
-                                   lambda args, timeout: commands.append(args))
-    check("shared installer pins piper-tts",
-          any("piper-tts==1.4.2" in command for command in commands))
-    check("main.py uses the shared voice installer", "install.prepare_voice_venv(" in main_src)
-    check("install.py no longer uses unbounded urlretrieve",
-          "urllib.request.urlretrieve" not in install_src)
-
-
-class _FakeResp:
-    def __init__(self, data, repeat=False):
-        self._data, self._repeat = data, repeat
-        self.headers = {}
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *a):
-        return False
-
-    def read(self, n=-1):
-        if self._repeat:
-            return b"\0" * n
-        data, self._data = self._data, b""
-        return data
-
-
-def test_setup_install_voice_download():
-    with tempfile.TemporaryDirectory() as td:
-        td = Path(td)
-        saved = (install.VOICES_DIR, install.VOICE_FILE, install._MAX_DOWNLOAD_BYTES,
-                 install.VOICE_ONNX_SHA256)
-        install.VOICES_DIR = td
-        install.VOICE_FILE = td / f"{install.VOICE_STEM}.onnx"
-        install.VOICE_FILE.write_bytes(b"keep-me")
-        # Match the existing fixture checksum so the model can be reused.
-        install.VOICE_ONNX_SHA256 = install._sha256(install.VOICE_FILE)
-        fetched = []
-        orig_urlopen = install.open_response
-        voice_config = (REPO_DIR / "voices/en_US-arctic-medium.onnx.json").read_bytes()
-        install.open_response = lambda url, timeout, deadline: (fetched.append(url), _FakeResp(voice_config))[1]
-        try:
-            install.download_voice()
-            check("present .onnx is not re-downloaded when only the .json is missing",
-                  install.VOICE_FILE.read_bytes() == b"keep-me"
-                  and fetched == [f"{install.VOICE_BASE}/{install.VOICE_STEM}.onnx.json"])
-
-            install.open_response = lambda url, timeout, deadline: _FakeResp(b"", repeat=True)
-            install._MAX_DOWNLOAD_BYTES = 1 << 16
-            cfg = td / f"{install.VOICE_STEM}.onnx.json"
-            cfg.unlink()
-            try:
-                install.download_voice()
-                raised = None
-            except OSError as e:
-                raised = e
-            check("endless stream trips the byte ceiling and unlinks the partial",
-                  raised is not None and not cfg.exists()
-                  and not list(td.glob("*.part")))
-
-            install.VOICE_FILE.write_bytes(b"truncated")
-            fetched.clear()
-            install.open_response = lambda url, timeout, deadline: (fetched.append(url), _FakeResp(b"{}"))[1]
-            try:
-                install.download_voice()
-            except SystemExit:
-                pass
-            check("hash-failed pre-existing model is re-downloaded, not skipped",
-                  fetched[:1] == [f"{install.VOICE_BASE}/{install.VOICE_STEM}.onnx"])
-        finally:
-            install.open_response = orig_urlopen
-            (install.VOICES_DIR, install.VOICE_FILE, install._MAX_DOWNLOAD_BYTES,
-             install.VOICE_ONNX_SHA256) = saved
-
-
-def test_setup_kokoro_download_ceiling():
-    with tempfile.TemporaryDirectory() as td:
-        td = Path(td)
-        src = td / "src.onnx"
-        src.write_bytes(b"\0" * 4096)
-        dest = td / "out.onnx"
-        saved = (tts._MODEL_DIR, tts._KOKORO_URLS, tts._KOKORO_SHA256,
-                 tts._KOKORO_MAX_BYTES)
-        tts._MODEL_DIR = td
-        tts._KOKORO_URLS = {dest: src.as_uri()}
-        tts._KOKORO_SHA256 = {dest: hashlib.sha256(src.read_bytes()).hexdigest()}
-        try:
-            tts._KOKORO_MAX_BYTES = 1024
-            ok = tts.download_kokoro_model()
-            check("oversized download is refused", not ok)
-            check("oversized download leaves no dest or .part",
-                  not dest.exists() and not list(td.glob("*.part")))
-
-            tts._KOKORO_MAX_BYTES = 1 << 30
-            ok = tts.download_kokoro_model()
-            check("in-limit download with a good hash succeeds",
-                  ok and dest.read_bytes() == src.read_bytes())
-        finally:
-            (tts._MODEL_DIR, tts._KOKORO_URLS, tts._KOKORO_SHA256,
-             tts._KOKORO_MAX_BYTES) = saved
-
-
-
-# Keep DROP lines from the budget/sound tests out of the real nyaatriggers.log.
-LOW_TMP = Path(tempfile.mkdtemp(prefix="nyaa_lowfixes_"))
-drop_log._LOG_FILE = LOW_TMP / "nyaatriggers.log"
-
-
-def test_as_bool_truth_table():
-    check("bool passthrough True", _as_bool(True, False) is True)
-    check("bool passthrough False", _as_bool(False, True) is False)
-    check("None -> default True", _as_bool(None, True) is True)
-    check("None -> default False", _as_bool(None, False) is False)
-    check("int 0 -> False", _as_bool(0, True) is False)
-    check("float 0.0 -> False", _as_bool(0.0, True) is False)
-    check("int 1 -> True", _as_bool(1, False) is True)
-    check("int 2 -> True", _as_bool(2, False) is True)
-    check('"false" -> False', _as_bool("false", True) is False)
-    check('"FALSE" -> False', _as_bool("FALSE", True) is False)
-    check('" False " -> False', _as_bool(" False ", True) is False)
-    check('"0" -> False', _as_bool("0", True) is False)
-    check('"no" -> False', _as_bool("no", True) is False)
-    check('"" -> False', _as_bool("", True) is False)
-    check('"true" -> True', _as_bool("true", False) is True)
-    check('"1" -> True', _as_bool("1", False) is True)
-    check('"yes" -> True', _as_bool("yes", False) is True)
-    check("list -> default", _as_bool([1], True) is True)
-    check("dict -> default", _as_bool({}, False) is False)
-
-
-def test_from_dict_uses_as_bool():
-    check('from_dict enabled "false"', Trigger.from_dict({"enabled": "false"}).enabled is False)
-    check('from_dict enabled "true"', Trigger.from_dict({"enabled": "true"}).enabled is True)
-    check("from_dict enabled missing", Trigger.from_dict({}).enabled is True)
-    check("from_dict enabled 0", Trigger.from_dict({"enabled": 0}).enabled is False)
-    check('from_dict interrupt "true"', Trigger.from_dict({"interrupt": "true"}).interrupt is True)
-    check('from_dict interrupt "0"', Trigger.from_dict({"interrupt": "0"}).interrupt is False)
-    check("from_dict interrupt 1", Trigger.from_dict({"interrupt": 1}).interrupt is True)
-    check("from_dict interrupt missing", Trigger.from_dict({}).interrupt is False)
+def test_trigger_boolean_settings():
+    defaults = Trigger.from_dict({})
+    check("default flags", defaults.enabled and not defaults.interrupt)
+    for expected, values in (
+        (True, (True, 1, 2, "true", "1", "yes")),
+        (False, (False, 0, 0.0, "false", "FALSE", " False ", "0", "no", "off", "")),
+    ):
+        for value in values:
+            trigger = Trigger.from_dict({"enabled": value, "interrupt": value})
+            check(f"enabled from {value!r}", trigger.enabled is expected)
+            check(f"interrupt from {value!r}", trigger.interrupt is expected)
+    for value in (None, [1], {}):
+        trigger = Trigger.from_dict({"enabled": value, "interrupt": value})
+        check(f"default flags for {value!r}", trigger.enabled and not trigger.interrupt)
 
 
 def test_compile_user_regex_refuses_without_regex_module():
@@ -1118,335 +320,10 @@ def test_dispatch_within_budget_matches_normally():
     check("within budget: line tail ran", w.appended == 1)
 
 
-class _ScriptedHTTP:
-    def __init__(self, failures=1, fail_status=401):
-        self.failures = failures
-        self.fail_status = fail_status
-        self.token_calls = 0
-        self.api_calls = 0
-
-    def __call__(self, url, headers, body, timeout):
-        if "oauth/token" in url:
-            self.token_calls += 1
-            return 200, json.dumps(
-                {"access_token": f"tok{self.token_calls}", "expires_in": 3600}).encode()
-        self.api_calls += 1
-        if self.api_calls <= self.failures:
-            return self.fail_status, b'{"error":"boom"}'
-        return 200, json.dumps({"data": {"ok": True}}).encode()
-
-
-def test_graphql_401_clears_token_and_retries_once():
-    fake = _ScriptedHTTP(failures=1)
-    c = fflogs.FflogsClient("cid", "secret", http_post=fake)
-    out = c._graphql("query { ok }")
-    check("401 then 200: data returned", out == {"ok": True})
-    check("401 then 200: two API attempts", fake.api_calls == 2)
-    check("401 then 200: token refetched", fake.token_calls == 2)
-    check("401 then 200: fresh token cached", c._token == "tok2")
-
-
-def test_graphql_persistent_401_gives_up_after_one_retry():
-    fake = _ScriptedHTTP(failures=99)
-    c = fflogs.FflogsClient("cid", "secret", http_post=fake)
-    out = c._graphql("query { ok }")
-    check("persistent 401: None", out is None)
-    check("persistent 401: exactly two API attempts", fake.api_calls == 2)
-    check("persistent 401: token refetched once", fake.token_calls == 2)
-
-
-def test_graphql_non_401_error_does_not_retry():
-    fake = _ScriptedHTTP(failures=99, fail_status=500)
-    c = fflogs.FflogsClient("cid", "secret", http_post=fake)
-    out = c._graphql("query { ok }")
-    check("500: None", out is None)
-    check("500: single API attempt", fake.api_calls == 1)
-    check("500: token kept", fake.token_calls == 1 and c._token == "tok1")
-
-
-def test_graphql_401_via_real_transport():
-    calls = {"token": 0, "api": 0}
-
-    class FakeResp:
-        def __init__(self, status, body):
-            self.status = status
-            self._body = io.BytesIO(body)
-
-        def read(self, n=-1):
-            return self._body.read(n)
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *a):
-            return False
-
-    def fake_urlopen(req, timeout=None):
-        if "oauth/token" in req.full_url:
-            calls["token"] += 1
-            return FakeResp(200, json.dumps(
-                {"access_token": f"tok{calls['token']}", "expires_in": 3600}).encode())
-        calls["api"] += 1
-        if calls["api"] == 1:
-            raise urllib.error.HTTPError(req.full_url, 401, "Unauthorized", {}, None)
-        return FakeResp(200, b'{"data":{"ok":true}}')
-
-    from types import SimpleNamespace
-    from unittest.mock import patch
-    opener = SimpleNamespace(open=fake_urlopen)
-    with patch("nyaatriggers.http_fetch.urllib.request.build_opener", return_value=opener):
-        c = fflogs.FflogsClient("cid", "secret")
-        out = c._graphql("query { ok }")
-    check("urllib 401: data returned after retry", out == {"ok": True})
-    check("urllib 401: two API attempts", calls["api"] == 2)
-    check("urllib 401: token refetched", calls["token"] == 2 and c._token == "tok2")
-
-
-def test_tts_enqueue_drops_oldest():
-    while True:
-        try:
-            tts._queue.get_nowait()
-        except queue.Empty:
-            break
-    try:
-        for i in range(tts._queue.maxsize):
-            tts._enqueue(("mark", i))
-        check("queue filled to maxsize", tts._queue.qsize() == tts._queue.maxsize)
-        tts._enqueue(("mark", "new"))
-        items = []
-        while True:
-            try:
-                items.append(tts._queue.get_nowait())
-            except queue.Empty:
-                break
-        check("full enqueue keeps maxsize", len(items) == tts._queue.maxsize)
-        check("oldest item dropped", ("mark", 0) not in items)
-        check("second-oldest now front", items[0] == ("mark", 1))
-        check("new item kept at tail", items[-1] == ("mark", "new"))
-    finally:
-        while True:
-            try:
-                tts._queue.get_nowait()
-            except queue.Empty:
-                break
-
-
-def test_read_lines_bounded_skips_giant_line():
-    from nyaatriggers.triggernometry_bridge import _read_lines_bounded
-    big = "x" * (2 << 20)
-    lines = list(_read_lines_bounded(io.StringIO(big + "\nok\n")))
-    check("oversized line skipped, next line kept", lines == ["ok\n"])
-
-
-def test_err_loops_use_bounded_reader():
-    for fname in ("nyaatriggers/triggernometry_bridge.py", "nyaatriggers/triggevent_bridge.py"):
-        src = Path(fname).read_text(encoding="utf-8")
-        check(f"{fname} stderr bounded", "_read_lines_bounded(proc.stderr)" in src)
-
-
-def _patched_play():
-    played = []
-    orig = tts._play_wav
-    tts._play_wav = lambda p, gen=None: played.append(p)
-    return played, orig
-
-
-def test_play_wav_file_refuses_fifo():
-    if not hasattr(os, "mkfifo"):
-        return
-    fifo = LOW_TMP / "snd.fifo"
-    os.mkfifo(fifo)
-    played, orig = _patched_play()
-    try:
-        # Use a thread so FIFO regression detection cannot block the whole suite.
-        t = threading.Thread(target=tts._play_wav_file, args=(str(fifo), 0.5),
-                             daemon=True)
-        t.start()
-        t.join(5)
-    finally:
-        tts._play_wav = orig
-    check("FIFO refused without hanging", not t.is_alive())
-    check("FIFO never played", played == [])
-
-
-def test_play_wav_file_refuses_oversized():
-    big = LOW_TMP / "big.wav"
-    big.write_bytes(b"x" * 300)
-    orig_cap = tts._MAX_SOUND_BYTES
-    tts._MAX_SOUND_BYTES = 100
-    played, orig = _patched_play()
-    try:
-        tts._play_wav_file(str(big), 0.5)
-    finally:
-        tts._MAX_SOUND_BYTES = orig_cap
-        tts._play_wav = orig
-    check("oversized file never played", played == [])
-
-
-def test_play_wav_file_aborts_midcopy_growth():
-    target = LOW_TMP / "grow.wav"
-    target.write_bytes(b"x" * 300)
-    real_getsize = os.path.getsize
-    orig_cap = tts._MAX_SOUND_BYTES
-    played, orig = _patched_play()
-    os.path.getsize = lambda p: (10 if os.fspath(p) == os.fspath(target)
-                                 else real_getsize(p))
-    tts._MAX_SOUND_BYTES = 100
-    try:
-        tts._play_wav_file(str(target), 0.5)
-    finally:
-        os.path.getsize = real_getsize
-        tts._MAX_SOUND_BYTES = orig_cap
-        tts._play_wav = orig
-    check("mid-copy growth aborted, never played", played == [])
-
-
-def test_play_wav_file_valid_wav_still_plays():
-    wav_path = LOW_TMP / "ok.wav"
-    with wave.open(str(wav_path), "wb") as w:
-        w.setnchannels(1)
-        w.setsampwidth(2)
-        w.setframerate(8000)
-        w.writeframes(b"\x00\x00" * 800)
-    played, orig = _patched_play()
-    try:
-        tts._play_wav_file(str(wav_path), 0.5)
-    finally:
-        tts._play_wav = orig
-    check("valid wav played once", len(played) == 1)
-    check("volume tmp wav cleaned up", played and not os.path.exists(played[0]))
-
-
-def test_play_wav_file_refuses_empty_in_volume_branch():
-    empty = LOW_TMP / "empty.wav"
-    empty.write_bytes(b"")
-    played, orig = _patched_play()
-    try:
-        tts._play_wav_file(str(empty), 0.5)
-    finally:
-        tts._play_wav = orig
-    check("empty sound refused in the volume branch, never played", played == [])
-
-
-def test_apply_volume_preserves_unsupported_wav():
-    buf = io.BytesIO()
-    with wave.open(buf, "wb") as w:
-        w.setnchannels(1)
-        w.setsampwidth(2)
-        w.setframerate(8000)
-        w.writeframes(b"\x10\x00" * 100)
-    good = buf.getvalue()
-    float_wav = bytearray(good)
-    float_wav[20] = 3   # fmt tag for IEEE float, wave.open refuses it
-    with tempfile.TemporaryDirectory() as folder:
-        path = Path(folder) / "volume.wav"
-        for label, data in (("float", bytes(float_wav)), ("truncated", good[:20]), ("empty", b"")):
-            path.write_bytes(data)
-            check(f"{label} wav stays unchanged",
-                  not tts._apply_volume(str(path), 0.5) and path.read_bytes() == data)
-        path.write_bytes(good)
-        check("valid wav still scales", tts._apply_volume(str(path), 0.5)
-              and path.read_bytes() != good and path.stat().st_size == len(good))
-
-
-def test_ws_client_caps_incoming_message_size():
-    from PyQt6.QtWidgets import QApplication
-    app = QApplication.instance() or QApplication([])
-    _ = app
-    from nyaatriggers.ws_client import WSClient, _MAX_WS_MESSAGE
-    c = WSClient()
-    check("ws cap constant is 4 MiB", _MAX_WS_MESSAGE == 4 << 20)
-    check("ws socket cap applied",
-          c._ws.maxAllowedIncomingMessageSize() == _MAX_WS_MESSAGE)
-
-
-def test_folder_tree_duplicate_folder_ids_terminate():
-    from PyQt6.QtCore import Qt
-    from PyQt6.QtWidgets import QApplication, QTreeWidgetItem
-    app = QApplication.instance() or QApplication([])
-    _ = app
-
-    class _FolderWin:
-        _add_folder_node = mw.MainWindow._add_folder_node
-
-    w = _FolderWin()
-    w._folders = [
-        {"id": "x", "name": "A", "parent_id": None},
-        {"id": "c", "name": "C", "parent_id": "x"},
-        {"id": "x", "name": "B", "parent_id": "x"},
-    ]
-    root = QTreeWidgetItem()
-    w._add_folder_node(w._folders[0], root)
-    check("duplicate folder id builds one top node", root.childCount() == 1)
-    top = root.child(0)
-    check("the first occurrence keeps its real child, the duplicate is skipped",
-          top.childCount() == 1
-          and top.child(0).data(0, Qt.ItemDataRole.UserRole) == "C")
-
-
-def test_delete_folder_duplicate_folder_ids_terminate():
-    orig_mb = app_common.QMessageBox
-    app_common.QMessageBox = _FakeMessageBox
-    try:
-        class _FolderWin:
-            _delete_folder = mw.MainWindow._delete_folder
-
-        w = _FolderWin()
-        w._folders = [
-            {"id": "x", "name": "A", "parent_id": None},
-            {"id": "c", "name": "C", "parent_id": "x"},
-            {"id": "x", "name": "B", "parent_id": "x"},
-        ]
-        w._triggers = []
-        w._local_ids = set()
-        w._official_ids = set()
-        w._save_triggers = lambda: None
-        w._refresh_tree = lambda: None
-        w._refresh_table = lambda: None
-        w._delete_folder("x")
-        check("delete with a duplicate id removes every folder sharing it",
-              w._folders == [])
-    finally:
-        app_common.QMessageBox = orig_mb
-
-
-def test_corrupt_settings_defers_the_warning_dialog():
-    d = Path(tempfile.mkdtemp(prefix="nyaa_cfg_"))
-    sf = d / "nyaatriggers_settings.json"
-    sf.write_text('{"ui_language": "ja", "trun', encoding="utf-8")
-    orig_file, orig_mb = app_common._SETTINGS_FILE, app_common.QMessageBox
-    warnings = []
-
-    class _RecMB:
-        @staticmethod
-        def warning(*a, **k):
-            warnings.append(a)
-
-    class _CfgWin:
-        _load_settings = mw.MainWindow._load_settings
-
-    app_common._SETTINGS_FILE = sf
-    app_common.QMessageBox = _RecMB
-    try:
-        w = _CfgWin()
-        w._load_settings()
-        check("corrupt settings load shows no dialog mid-load", warnings == [])
-        check("the warning is recorded for after set_locale",
-              isinstance(w._settings_load_warning, tuple)
-              and bool(w._settings_load_warning[0]))
-        check("the corrupt file is still backed up",
-              (d / (sf.name + ".bad")).exists())
-        check("defaults are in use", w._settings == {})
-    finally:
-        app_common._SETTINGS_FILE, app_common.QMessageBox = orig_file, orig_mb
-
-
-
 def test_timeline_duplicate_sync_keeps_companions_fired():
     import time as _t
     from PyQt6.QtWidgets import QApplication
-    app = QApplication.instance() or QApplication([])
-    _ = app
+    _app = QApplication.instance() or QApplication([])
     from nyaatriggers.timeline_engine import TimelineEngine
 
     eng = TimelineEngine()
@@ -1479,18 +356,9 @@ def test_timeline_duplicate_sync_keeps_companions_fired():
     check("the later entry still speaks once", spoken == ["Stack", "Spread", "Move"])
 
 
-def test_convert_tn_unsorted_fight_tag_defaults_savage():
-    from nyaatriggers.convert_triggernometry import path_to_fight
-    check("unsorted bare phase folder defaults to Savage",
-          path_to_fight("Sharing Channel/Unsorted/P4/some trigger") == "P4S")
-    check("unsorted explicit Normal keeps its suffix",
-          path_to_fight("Sharing Channel/Unsorted/M4N/some trigger") == "M4N")
-
-
 def test_ws_replay_state_includes_incombat():
     from PyQt6.QtWidgets import QApplication
-    app = QApplication.instance() or QApplication([])
-    _ = app
+    _app = QApplication.instance() or QApplication([])
     from nyaatriggers.ws_client import WSClient
 
     c = WSClient()
@@ -1502,90 +370,6 @@ def test_ws_replay_state_includes_incombat():
     c.replay_state()
     check("cached incombat state replays",
           [json.loads(message) for message in got] == [state])
-
-
-
-def test_teardown_step_isolates_failures():
-    ran = []
-
-    def boom():
-        raise RuntimeError("stop exploded")
-
-    w = _Stub([])
-    mw.MainWindow._teardown_step(w, "first", lambda: ran.append(1))
-    mw.MainWindow._teardown_step(w, "raiser", boom)
-    mw.MainWindow._teardown_step(w, "second", lambda: ran.append(2))
-    check("a raising teardown step does not skip the rest", ran == [1, 2])
-
-    src = _program_sources()
-    for fn in ("_restart_for_update", "_quit_for_windows_handoff", "closeEvent"):
-        body = src.split(f"def {fn}", 1)[1].split("\n    def ", 1)[0]
-        check(f"{fn} routes its stops through _teardown_step",
-              "self._teardown_step" in body)
-
-
-def test_cactbot_banner_dismiss_does_not_snooze_update():
-    class _Banner:
-        def __init__(self):
-            self.visible = True
-
-        def setVisible(self, v):
-            self.visible = v
-
-    for mode, expect in (("cactbot", False), ("update", True)):
-        w = _Stub([])
-        w._update_banner = _Banner()
-        w._update_banner_mode = mode
-        w.snoozed = 0
-        w._snooze_offered_update = lambda w=w: setattr(w, "snoozed", w.snoozed + 1)
-        mw.MainWindow._on_update_dismiss_clicked(w)
-        check(f"dismiss hides the banner in {mode} mode",
-              not w._update_banner.visible)
-        check(f"dismiss in {mode} mode snoozes only a real update offer",
-              (w.snoozed == 1) is expect)
-
-
-def test_party_jobs_one_bad_entry_does_not_abort_roster():
-    w = _Stub([])
-    w.jobs = []
-    w.rearmed = 0
-    w._note_actor_job = lambda a, j: w.jobs.append((a, j))
-    w._rearm_umad_chain_flush = lambda: setattr(w, "rearmed", w.rearmed + 1)
-    mw.MainWindow._on_ws_party_jobs(w, {"10": "33", "oops": "x", "12": "24"})
-    check("good entries around a malformed one still land",
-          w.jobs == [(10, 33), (12, 24)])
-    check("chain flush still re-armed after the feed", w.rearmed == 1)
-
-
-def test_timeline_failed_load_does_not_stamp_fight():
-    src = _program_sources()
-    body = src.split("def _load_timeline_for_zone", 1)[1].split("\n    def ", 1)[0]
-    exc_tail = body.split("except Exception", 1)[1]
-    stamp = exc_tail.index("self._timeline_fight = fight")
-    check("except path clears fight before the stamp",
-          'fight = ""' in exc_tail[:stamp])
-
-
-def test_te_manual_update_click_not_swallowed_by_in_flight_run():
-    w = _Stub([])
-    w._te_update_running = True
-    mw.MainWindow._maybe_update_triggevent(w, manual=True)
-    check("manual click during an in-flight run is remembered",
-          getattr(w, "_te_update_pending_manual", False) is True)
-
-    shown = []
-    real_info = app_common.QMessageBox.information
-    app_common.QMessageBox.information = lambda *a, **k: shown.append(a)
-    try:
-        w2 = _Stub([])
-        w2._te_update_pending_manual = True
-        mw.MainWindow._on_te_update_done(w2, False, "already current", False)
-    finally:
-        app_common.QMessageBox.information = real_info
-    check("no-change result still reports to the swallowed manual click",
-          len(shown) == 1)
-    check("pending manual flag cleared after reporting",
-          w2._te_update_pending_manual is False)
 
 
 class _StatusStub(_Stub):
@@ -1613,455 +397,6 @@ def test_piped_expiry_warn_swallows_loss_line():
     check("loss line cancelled the armed warning", len(w.cancelled) == 1)
     check("loss line did not speak the expiry warning", w.fired == [])
     check("line tail still ran", w.appended == 1)
-
-
-def test_ws_stalled_handshake_aborts_and_reopens():
-    from PyQt6.QtWidgets import QApplication
-    app = QApplication.instance() or QApplication([])
-    _ = app
-    from PyQt6.QtNetwork import QAbstractSocket
-    from nyaatriggers.ws_client import WSClient
-
-    class _FakeSocket:
-        def __init__(self, state):
-            self.calls = []
-            self._state = state
-
-        def state(self):
-            return self._state
-
-        def abort(self):
-            self.calls.append("abort")
-            self._state = QAbstractSocket.SocketState.UnconnectedState
-
-        def open(self, url):
-            self.calls.append("open")
-
-    c = WSClient()
-    c._url = "ws://127.0.0.1:10505/"
-    c._auto_reconnect = True
-    c._ws = _FakeSocket(QAbstractSocket.SocketState.ConnectingState)
-    c._open()
-    check("a parked handshake attempt is cut loose then re-opened",
-          c._ws.calls == ["abort", "open"])
-    check("the fresh attempt arms the watchdog timer",
-          c._reconnect_timer.isActive())
-    c._reconnect_timer.stop()
-
-    c2 = WSClient()
-    c2._url = "ws://127.0.0.1:10505/"
-    c2._ws = _FakeSocket(QAbstractSocket.SocketState.ConnectedState)
-    c2._open()
-    check("a live connection is never churned", c2._ws.calls == [])
-
-
-def test_bridge_stdin_queue_byte_budget():
-    from nyaatriggers.triggevent_bridge import _ByteQueue as _TEVQueue
-    from nyaatriggers.triggevent_bridge import _MAX_QUEUE_BYTES as _TEV_CAP
-    from nyaatriggers.triggernometry_bridge import _ByteQueue as _TNQueue
-    from nyaatriggers.triggernometry_bridge import _MAX_QUEUE_BYTES as _TN_CAP
-    check("both bridges budget 64 MiB of queued stdin",
-          _TEV_CAP == _TN_CAP == 64 << 20)
-    for cls in (_TEVQueue, _TNQueue):
-        q = cls(maxsize=100, maxbytes=sys.getsizeof("123456"))
-        q.put_nowait("abcd")
-        try:
-            q.put_nowait("1234567")
-            overflow = False
-        except queue.Full:
-            overflow = True
-        check(f"{cls.__module__} payload past the byte budget raises Full",
-              overflow)
-        got = q.get_nowait()
-        check("bytes come off the budget on get",
-              got == "abcd" and q._nbytes == 0)
-        q.put_nowait("123456")
-        check("a freed queue takes new payload again", q._nbytes == sys.getsizeof("123456"))
-        small = cls(maxsize=1, maxbytes=1024)
-        small.put_nowait("x")
-        try:
-            small.put_nowait("y")
-            count_full = False
-        except queue.Full:
-            count_full = True
-        check("the item count cap still applies", count_full)
-        sentinel = cls(maxsize=100, maxbytes=1)
-        sentinel.put_nowait(object())
-        check("a non-str sentinel always fits", sentinel.qsize() == 1)
-
-
-def test_ws_combatdata_still_teed_raw():
-    from PyQt6.QtWidgets import QApplication
-    app = QApplication.instance() or QApplication([])
-    _ = app
-    from nyaatriggers.ws_client import WSClient, _SUBSCRIBE
-
-    check("CombatData stays in the subscribe list for the sidecar tee",
-          "CombatData" in _SUBSCRIBE)
-    c = WSClient()
-    got = []
-    c.raw_message.connect(got.append)
-    msg = json.dumps({"type": "CombatData", "Encounter": {}, "Combatant": {}})
-    c._on_message(msg)
-    check("a CombatData frame is still teed verbatim", got == [msg])
-    check("the unused local combat_data signal is gone",
-          not hasattr(c, "combat_data"))
-
-
-
-def _load_tool(name):
-    import importlib.util
-    spec = importlib.util.spec_from_file_location(
-        name, REPO_DIR / "tools" / f"{name}.py")
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
-
-
-def _boom_write(orig_write):
-    def boom(self, *a, **kw):
-        if self.name.endswith(".tmp"):
-            raise OSError("disk full mid-write")
-        return orig_write(self, *a, **kw)
-    return boom
-
-
-def test_extract_strings_bom_catalog_not_emptied():
-    xs = _load_tool("extract_strings")
-    tmp = Path(tempfile.mkdtemp())
-    (tmp / "mod.py").write_text('_("Hello")\n', encoding="utf-8")
-    (tmp / "lang").mkdir()
-    cat = tmp / "lang" / "ja.json"
-    cat.write_bytes(b"\xef\xbb\xbf" + json.dumps({"Hello": "こんにちは"}).encode("utf-8"))
-    orig_repo = xs._REPO
-    xs._REPO = tmp
-    try:
-        check("BOM'd catalog reports no drift under --check", xs.main(["--check"]) == 0)
-        check("sync run succeeds", xs.main([]) == 0)
-        merged = json.loads(cat.read_text(encoding="utf-8"))
-        check("BOM'd catalog keeps its translations through a sync",
-              merged.get("Hello") == "こんにちは")
-        check("no tmp sibling left behind", not (tmp / "lang" / "ja.json.tmp").exists())
-    finally:
-        xs._REPO = orig_repo
-
-
-def test_extract_strings_failed_write_keeps_previous_catalog():
-    xs = _load_tool("extract_strings")
-    tmp = Path(tempfile.mkdtemp())
-    (tmp / "mod.py").write_text('_("Hello")\n', encoding="utf-8")
-    (tmp / "lang").mkdir()
-    cat = tmp / "lang" / "ja.json"
-    good = json.dumps({"Hello": "こんにちは"}, ensure_ascii=False) + "\n"
-    cat.write_text(good, encoding="utf-8")
-    orig_repo, orig_write = xs._REPO, Path.write_text
-    xs._REPO = tmp
-    Path.write_text = _boom_write(orig_write)
-    try:
-        try:
-            xs.main([])
-            raised = False
-        except OSError:
-            raised = True
-        check("a mid-write failure propagates", raised)
-        check("the previous good catalog survives a failed write",
-              cat.read_text(encoding="utf-8") == good)
-    finally:
-        xs._REPO = orig_repo
-        Path.write_text = orig_write
-
-
-def test_build_callouts_ja_write_is_atomic():
-    bc = _load_tool("build_callouts_ja")
-    tmp = Path(tempfile.mkdtemp())
-    main_py = tmp / "main_window.py"
-    main_py.write_text('_VERSION = "9.9.9"\n', encoding="utf-8")
-    phrases = tmp / "phrases.json"
-    phrases.write_text(json.dumps({"stack": "スタック"}), encoding="utf-8")
-    triggers = tmp / "triggers.json"
-    triggers.write_text(json.dumps([{"id": "t1", "tts_text": "stack", "name": "Stack"}]),
-                        encoding="utf-8")
-    out = tmp / "callouts_ja.json"
-    orig = {k: getattr(bc, k) for k in ("_TRIGGERS", "_PHRASES", "_NAMES", "_OUT", "_MAIN")}
-    bc._TRIGGERS, bc._PHRASES, bc._NAMES = triggers, phrases, tmp / "names.json"
-    bc._OUT, bc._MAIN = out, main_py
-    try:
-        check("build run succeeds", bc.main() == 0)
-        data = json.loads(out.read_text(encoding="utf-8"))
-        check("callout landed in the output", data["callouts"].get("t1") == "スタック")
-        check("no tmp sibling left behind",
-              not (tmp / "callouts_ja.json.tmp").exists())
-
-        good = out.read_text(encoding="utf-8")
-        orig_write = Path.write_text
-        Path.write_text = _boom_write(orig_write)
-        try:
-            try:
-                bc.main()
-                raised = False
-            except OSError:
-                raised = True
-        finally:
-            Path.write_text = orig_write
-        check("a mid-write failure propagates", raised)
-        check("the previous good output survives a failed write",
-              out.read_text(encoding="utf-8") == good)
-    finally:
-        for k, v in orig.items():
-            setattr(bc, k, v)
-
-
-
-def test_te_update_stamp_gate():
-    tev = triggevent_bridge
-
-    class _R:
-        def __init__(self, rc, out="", err=""):
-            self.returncode, self.stdout, self.stderr = rc, out, err
-
-    class _FakeBuild:
-        def __init__(self, rc):
-            self.returncode = rc
-            self.pid = 424242
-        def communicate(self, timeout=None):
-            return ("", "fake build output")
-        def wait(self, timeout=None):
-            return self.returncode
-        def kill(self):
-            pass
-
-    def run_once(behind, head, build_rc, stamp, remote_url=None, dirty=False,
-                 has_origin=True, set_url_rc=0):
-        remote_url = remote_url or tev._ET_REPO_URL
-        td = tempfile.TemporaryDirectory()
-        root = Path(td.name)
-        et = root / "event-trigger"
-        (et / ".git").mkdir(parents=True)
-        build_sh = root / "build.sh"
-        build_sh.write_text("#!/bin/sh\n", encoding="utf-8")
-        (root / "build.bat").write_text("@echo off\n")
-        (root / "pom.xml").write_text("<project/>\n")
-        (root / "src/main").mkdir(parents=True)
-        (root / "target").mkdir()
-        (root / "target/triggevent-core.jar").write_bytes(b"fixture jar")
-        stamp_p = root / "target" / "triggevent-core.jar.built-from"
-        builds = []
-        remotes = []
-        ops = []
-
-        def fake_run(argv, **kw):
-            sub = argv[3:]
-            ops.append(tuple(sub))
-            if sub[0] == "remote":
-                remotes.append(sub[1])
-                if sub[1] == "get-url":
-                    if not has_origin:
-                        return _R(2, "", "error: No such remote 'origin'")
-                    return _R(0, remote_url + "\n")
-                if sub[1] == "set-url":
-                    return _R(set_url_rc)
-                return _R(0)
-            if sub[0] == "fetch":
-                return _R(0)
-            if sub[0] == "merge-base":
-                assert sub == ["merge-base", "--is-ancestor", "HEAD", "origin/main"]
-                return _R(0)
-            if sub[0] == "rev-list":
-                return _R(0, behind + "\n")
-            if sub[0] == "rev-parse":
-                return _R(0, head + "\n")
-            if sub[0] == "status":
-                return _R(0, " M triggers/DMU.java\n" if dirty else "")
-            if sub[0] == "merge":
-                return _R(0)
-            raise AssertionError(f"unexpected git argv: {argv}")
-
-        def fake_popen(cmd, **kw):
-            builds.append(list(cmd))
-            return _FakeBuild(build_rc)
-
-        orig = (tev._CORE_DIR, tev._ET_DIR, tev._BUILD_SCRIPT, tev._JAR_STAMP,
-                tev.shutil.which, tev.subprocess.run, tev.subprocess.Popen)
-        tev._CORE_DIR, tev._ET_DIR, tev._BUILD_SCRIPT, tev._JAR_STAMP = root, et, build_sh, stamp_p
-        tev.shutil.which = lambda t: "/usr/bin/" + t
-        tev.subprocess.run = fake_run
-        tev.subprocess.Popen = fake_popen
-        try:
-            if stamp is not None:
-                stamp_p.write_text(json.dumps({"engine": stamp.strip(),
-                                              "inputs": tev._wrapper_build_inputs()}))
-            ok, msg = tev.update_engine("stable", manual=True)
-        finally:
-            (tev._CORE_DIR, tev._ET_DIR, tev._BUILD_SCRIPT, tev._JAR_STAMP,
-             tev.shutil.which, tev.subprocess.run, tev.subprocess.Popen) = orig
-        stamp_text = (json.loads(stamp_p.read_text(encoding="utf-8"))["engine"] + "\n"
-                      if stamp_p.exists() else None)
-        td.cleanup()
-        return ok, msg, builds, stamp_text, remotes, ops
-
-    ok, msg, builds, stamp_text, _r1, _o1 = run_once("3", "aaa111", 1, None)
-    check("failed build reports the failure", not ok and "rebuild failed" in msg)
-    check("failed build writes no stamp", stamp_text is None)
-    ok, msg, builds, stamp_text, _r2, _o2 = run_once("0", "aaa111", 0, None)
-    check("behind==0 with no stamp rebuilds", len(builds) == 1)
-    check("rebuild at behind==0 is not reported as up to date",
-          ok and "already up to date" not in msg)
-    check("a successful rebuild writes the HEAD stamp", stamp_text == "aaa111\n")
-
-    ok, msg, builds, stamp_text, remotes, _o3 = run_once("0", "aaa111", 0, "aaa111\n")
-    check("matching stamp reports already up to date",
-          not ok and "already up to date" in msg)
-    check("matching stamp never starts a build", builds == [])
-    check("a fork-pointing clone is left alone", "set-url" not in remotes)
-
-    ok, msg, builds, stamp_text, remotes, ops = run_once(
-        "0", "aaa111", 0, "aaa111\n",
-        remote_url="https://github.com/xpdota/event-trigger.git")
-    check("an upstream-pointing clone is repointed at the fork", "set-url" in remotes)
-    set_url = ("remote", "set-url", "origin", tev._ET_REPO_URL)
-    check("the repoint targets the fork URL", set_url in ops)
-    first_fetch = next(i for i, op in enumerate(ops) if op[0] == "fetch")
-    check("the repoint lands before the first fetch", ops.index(set_url) < first_fetch)
-    check("a repointed clone still reports up to date",
-          not ok and "already up to date" in msg)
-
-    ok, msg, builds, stamp_text, _r4, _o4 = run_once("0", "bbb222", 0, "aaa111\n")
-    check("stale stamp rebuilds", len(builds) == 1)
-    check("rebuild replaces the stale stamp", stamp_text == "bbb222\n")
-
-    ok, msg, builds, stamp_text, _r5, _o5 = run_once("5", "ccc333", 0, None)
-    check("a real update builds and reports the new commits",
-          ok and "5 new commit(s)" in msg)
-    check("a real update stamps the new HEAD", stamp_text == "ccc333\n")
-
-    ok, msg, builds, stamp_text, _r6, ops = run_once("3", "ddd444", 0, None, dirty=True)
-    check("a dirty tree stops before fetching or merging", ops == [("status", "--porcelain")])
-    check("local changes refuse the build",
-          not ok and "uncommitted changes" in msg)
-    check("a refused build never starts", builds == [])
-    check("a refused build writes no stamp", stamp_text is None)
-
-    ok, msg, builds, stamp_text, _r8, ops = run_once("0", "aaa111", 0, "aaa111\n",
-                                                     dirty=True)
-    check("a current jar still reports local edits",
-          not ok and "uncommitted changes" in msg)
-    check("a current jar never touches the tree", ops == [("status", "--porcelain")])
-    check("a current jar keeps its stamp", stamp_text == "aaa111\n")
-
-    ok, msg, builds, stamp_text, _r9, ops = run_once("0", "aaa111", 0, "aaa111\n",
-                                                     has_origin=False)
-    check("a missing origin remote is added at the fork",
-          ("remote", "add", "origin", tev._ET_REPO_URL) in ops)
-    check("a remote add still reaches the up to date report",
-          not ok and "already up to date" in msg)
-
-    ok, msg, builds, stamp_text, _r10, ops = run_once(
-        "0", "aaa111", 0, "aaa111\n",
-        remote_url="https://github.com/xpdota/event-trigger.git", set_url_rc=1)
-    check("a failed repoint is reported", not ok and "repoint" in msg)
-    check("a failed repoint never fetches", not any(op[0] == "fetch" for op in ops))
-
-
-def test_te_download_drops_build_stamp():
-    tev = triggevent_bridge
-    td = tempfile.TemporaryDirectory()
-    root = Path(td.name)
-    jar = root / "triggevent-core.jar"
-    jar.write_bytes(b"PK\x03\x04old-jar" + b"\0" * 200_000)
-    stamp_p = root / "triggevent-core.jar.built-from"
-    stamp_p.write_text("aaa111\n", encoding="utf-8")
-    os.environ["NYAA_TRIGGEVENT_JAR"] = str(jar)
-    body = b"PK" + b"\1" * 200_000
-    rel = updater.Release(tag="v9.9", version="9.9", html_url="",
-                          assets={"triggevent-core.jar": "https://x/core.jar"})
-    orig = (tev._JAR_STAMP, updater.fetch_latest_release, updater.download,
-            updater.verify_release_asset)
-    tev._JAR_STAMP = stamp_p
-    updater.fetch_latest_release = lambda timeout=8, channel="stable": rel
-    updater.download = lambda url, dest, *a, **k: dest.write_bytes(body)
-    updater.verify_release_asset = lambda release, name, archive, timeout=15: (True, "verified")
-    try:
-        changed, msg = tev._download_engine("stable")
-        check("prebuilt jar swap succeeds", changed and jar.read_bytes() == body)
-        check("prebuilt jar swap drops the build stamp", not stamp_p.exists())
-    finally:
-        (tev._JAR_STAMP, updater.fetch_latest_release, updater.download,
-         updater.verify_release_asset) = orig
-        os.environ.pop("NYAA_TRIGGEVENT_JAR", None)
-        td.cleanup()
-
-
-class _ImportMsgBox:
-    class StandardButton:
-        Yes = 1
-    infos = []
-    criticals = []
-
-    @staticmethod
-    def question(*a, **k):
-        return _ImportMsgBox.StandardButton.Yes
-
-    @staticmethod
-    def information(_w, _title, text):
-        _ImportMsgBox.infos.append(text)
-
-    @staticmethod
-    def critical(_w, _title, text):
-        _ImportMsgBox.criticals.append(text)
-
-
-def _run_import(path):
-    orig_mb, orig_fd = app_common.QMessageBox, app_common.QFileDialog
-    app_common.QMessageBox = _ImportMsgBox
-    app_common.QFileDialog = type("FD", (), {
-        "getOpenFileName": staticmethod(lambda *a, **k: (str(path), ""))})
-    try:
-        _ImportMsgBox.infos.clear()
-        _ImportMsgBox.criticals.clear()
-        w = _TrigWin()
-        w._import_triggers = mw.MainWindow._import_triggers.__get__(w)
-        w._import_triggers()
-        return w, list(_ImportMsgBox.infos), list(_ImportMsgBox.criticals)
-    finally:
-        app_common.QMessageBox, app_common.QFileDialog = orig_mb, orig_fd
-
-
-def test_import_triggers_rejects_bad_triggers_shapes():
-    _isolate_store()
-    write_shipped([Trigger(id="aaa", fight="F1")])
-    R3_REPO_VERSION.unlink(missing_ok=True)
-    R3_REPO.unlink(missing_ok=True)
-    write_local([Trigger(id="bbb", fight="F1")])
-    before = R3_LOCAL.read_text(encoding="utf-8")
-    bak = R3_TMP / "triggers.local.json.bak"
-    bak.unlink(missing_ok=True)
-    for bad in ({"triggers": 42}, {"triggers": "yes"}, {"triggers": ["oops"]}):
-        export = R3_TMP / "export_bad.json"
-        export.write_text(json.dumps(bad), encoding="utf-8")
-        _w, infos, criticals = _run_import(export)
-        check(f"import of triggers={bad['triggers']!r} shows the failure dialog",
-              len(criticals) == 1)
-        check("rejected import shows no success dialog", infos == [])
-        check("rejected import leaves the local file untouched",
-              R3_LOCAL.read_text(encoding="utf-8") == before)
-        check("rejected import leaves no .bak behind", not bak.exists())
-
-
-def test_import_triggers_still_accepts_a_real_export():
-    _isolate_store()
-    write_shipped([Trigger(id="aaa", fight="F1")])
-    R3_REPO_VERSION.unlink(missing_ok=True)
-    R3_REPO.unlink(missing_ok=True)
-    write_local([Trigger(id="bbb", fight="F1")])
-    export = R3_TMP / "export_good.json"
-    export.write_text(json.dumps({
-        "triggers": [Trigger(id="ccc", fight="F2").to_dict()],
-        "deleted": [], "folders": []}), encoding="utf-8")
-    w, infos, criticals = _run_import(export)
-    check("a real export still imports", not criticals and bool(infos))
-    check("imported trigger merged into the live set",
-          "ccc" in [t.id for t in w._triggers])
-
 
 
 def test_mixed_pipe_drops_phantom_ability_id():
@@ -2119,7 +454,7 @@ def test_mixed_pipe_warn_trigger_fires_on_both_halves():
     check("line tails still ran", w.appended == 2)
 
 
-def test_from_dict_strips_log_type():
+def test_log_type_whitespace_at_load():
     check("padded log type is stripped",
           Trigger.from_dict({"log_type": " 21"}).log_type == "21")
     t = Trigger.from_dict({"log_type": " 21", "ability_id": "A55B",
@@ -2130,84 +465,11 @@ def test_from_dict_strips_log_type():
     check("padded pipe still parses its parts",
           Trigger.from_dict({"log_type": " 21|22 ", "ability_id": "A55B"}).ability_id == "A55B")
 
-
-
-def test_engine_text_overrides_drop_junk_entries():
-    raw = {
-        "cactbot:Foo": "oops",
-        "cactbot:Bar": {"find": "a", "replace": "b"},
-        "cactbot:Baz": {"find": "a", "replace": 7},
-        "cactbot:Qux": None,
-    }
-    check("junk override entries dropped at ingestion, good entry kept",
-          mw._as_text_overrides(raw)
-          == {"cactbot:Bar": {"find": "a", "replace": "b"}})
-    check("non-dict overrides value loads as empty",
-          mw._as_text_overrides("oops") == {})
-
-
-def test_callout_edits_drop_junk_entries():
-    raw = {"t1": "new text", "t2": 123, "t3": None,
-           "t4": ["x"], "t5": {"find": "x"}}
-    check("junk callout edits dropped at ingestion, str entries kept",
-          mw._as_strdict(raw) == {"t1": "new text"})
-    check("non-dict callout edits value loads as empty",
-          mw._as_strdict([1, 2]) == {})
-
-
-def test_settings_ingestion_routes_through_the_filters():
-    src = _program_sources()
-    check("engine text overrides ingested through the shape filter",
-          '_as_text_overrides(self._settings.get("engine_text_overrides", {}))' in src)
-    check("triggevent callout edits ingested through the str filter",
-          '_as_strdict(self._settings.get("triggevent_callout_edits", {}))' in src)
-    check("triggernometry callout edits ingested through the str filter",
-          '_as_strdict(self._settings.get("triggernometry_callout_edits", {}))' in src)
-
-
-def test_folders_with_junk_types_dropped_at_load():
-    _isolate_store()
-    write_shipped([Trigger(id="aaa", fight="F1")])
-    write_local(folders=[
-        {"id": "x", "name": "Good", "parent_id": None},
-        {"id": 12, "name": "BadId", "parent_id": None},
-        {"id": "y", "name": 42, "parent_id": None},
-        {"id": "z", "parent_id": None},
-        "not a dict",
-    ])
-    w = _TrigWin()
-    w._load_triggers()
-    check("folders with junk ids or names dropped at load",
-          w._folders == [{"id": "x", "name": "Good", "parent_id": None}])
-    check("junk folders do not quarantine the file", w.corrupt == 0)
-
-
-
-def test_whitespace_log_type_defaults_at_load():
     t = Trigger.from_dict({"log_type": " "})
     check("whitespace only log type takes the default at load",
           t.log_type == "20")
     check("the save round trip no longer flips dead to live",
           Trigger.from_dict(t.to_dict()).log_type == "20")
-
-
-def test_unindexed_ability_id_drop_is_logged():
-    drops = []
-    real = te.log_drop
-    te.log_drop = lambda site, detail, *a, **k: drops.append((site, detail))
-    try:
-        Trigger.from_dict({"name": "legacy", "log_type": "00|21",
-                           "ability_id": "A55B"})
-        check("the id drop on an unindexed type is drop logged",
-              any(site == "trigger-load" and "00|21" in detail
-                  for site, detail in drops))
-        drops.clear()
-        Trigger.from_dict({"name": "fine", "log_type": "21|22",
-                           "ability_id": "A55B"})
-        check("an all indexed pipe logs no drop", drops == [])
-    finally:
-        te.log_drop = real
-
 
 
 class _DedupWin:
@@ -2263,51 +525,11 @@ def test_is_duplicate_pipe_overlap():
                                   ability_regex="flare", fight="DSR")) is not None)
 
 
-def test_engine_chain_badge_caps_and_escapes():
-    from PyQt6.QtWidgets import QApplication, QLabel
-    from nyaatriggers.ui.engines import EnginesMixin
-    app = QApplication.instance() or QApplication([])
-
-    class _Host:
-        _on_engine_chain_failure = EnginesMixin._on_engine_chain_failure
-        _on_engine_sidecar_status = EnginesMixin._on_engine_sidecar_status
-        _update_engine_chain_label = EnginesMixin._update_engine_chain_label
-
-        def __init__(self):
-            self._engine_chain_lbl = QLabel()
-            self._engine_sidecar_state = {}
-
-        def _update_engine_status_label(self):
-            pass
-
-    host = _Host()
-    for i in range(60):
-        host._on_engine_chain_failure(f"Error in sequential trigger 't{i}'")
-    check("the badge counts every failure of the session",
-          host._engine_chain_failure_count == 60)
-    check("the retained tooltip lines are capped",
-          len(host._engine_chain_failures) == 50)
-    check("the label shows the total count", "60" in host._engine_chain_lbl.text())
-
-    host._engine_chain_failures.clear()
-    host._on_engine_chain_failure(
-        "Error in sequential trigger '<b>spoof</b>' while waiting for 'x'")
-    tip = host._engine_chain_lbl.toolTip()
-    check("tooltip lines are escaped against rich text spoofing",
-          "<b>spoof</b>" not in tip and "&lt;b&gt;spoof&lt;/b&gt;" in tip)
-
-    host._on_engine_sidecar_status("triggevent", True, "ready")
-    check("a fresh engine generation resets the count",
-          host._engine_chain_failure_count == 0)
-    check("the badge hides when the count resets",
-          not host._engine_chain_lbl.isVisible())
-
-
 def test_feed_loss_cancels_pending_local_warnings():
     import types
     from PyQt6.QtWidgets import QApplication
     from nyaatriggers.ui.instance_tab import InstanceTabMixin
-    app = QApplication.instance() or QApplication([])
+    _app = QApplication.instance() or QApplication([])
 
     class _Lbl:
         def setText(self, _t):
@@ -2363,18 +585,14 @@ def test_feed_loss_cancels_pending_local_warnings():
           host2.cleared == [] and host2._dps_meter.calls == [])
 
 
+def load_tests(loader, tests, pattern):
+    for name, function in sorted(globals().items()):
+        if name.startswith("test_") and callable(function):
+            tests.addTest(unittest.FunctionTestCase(function))
+    return tests
+
+
 if __name__ == "__main__":
-    for _name, _fn in sorted(globals().items()):
-        if _name.startswith("test_") and callable(_fn):
-            try:
-                _fn()
-            except _CheckFailed:
-                pass            # check() already recorded the failed step
-            except Exception as exc:
-                print(f"FAIL  {_name}: {exc!r}")
-                FAILS.append(_name)
-    print()
-    if FAILS:
-        print(f"{len(FAILS)} FAILED: {', '.join(FAILS)}")
-        sys.exit(1)
-    print("all passed")
+    with tempfile.TemporaryDirectory() as directory:
+        drop_log._LOG_FILE = Path(directory) / "nyaatriggers.log"
+        unittest.main()

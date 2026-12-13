@@ -29,6 +29,7 @@ static class Program
     static bool temporaryConfigCleanupStarted;
 
     static readonly Dictionary<string, Triggernometry.Action> _calloutActions = new Dictionary<string, Triggernometry.Action>();
+    static readonly Dictionary<Triggernometry.Action, string> _calloutIds = new Dictionary<Triggernometry.Action, string>();
     static readonly Dictionary<string, string> _calloutOriginal = new Dictionary<string, string>();
     static readonly Dictionary<string, string> _calloutOverride = new Dictionary<string, string>();
     static readonly Dictionary<string, string> _displayOverride = new Dictionary<string, string>();
@@ -124,7 +125,8 @@ static class Program
         plug.ActiveEncounterHook   = () => "";
         plug.LastEncounterHook     = () => "";
         plug.EncounterDurationHook  = EncounterDuration;
-        plug.TtsPlaybackHook       = EmitCallout;
+        plug.TtsPlaybackHook       = value => EmitCallout(value, null);
+        plug.TtsActionPlaybackHook = EmitCallout;
         plug.SoundPlaybackHook     = (file, vol) => Out("{\"t\":\"sound\",\"file\":" + J(file) + ",\"volume\":" + vol + "}");
         plug.SetCombatStateHook    = SetCombatState;
         plug.LogAllNetworkHook     = b => { };
@@ -358,7 +360,13 @@ static class Program
                 // Keep the existing top-level speech indexes.
                 string suffix = path.Length == 0 ? index.ToString() : "loop:" + path + position;
                 string id = trigger.Id.ToString() + "#" + suffix;
-                lock (_coLock) { _calloutActions[id] = action; if (!_calloutOriginal.ContainsKey(id)) _calloutOriginal[id] = text; }
+                lock (_coLock)
+                {
+                    if (_calloutActions.TryGetValue(id, out var previous)) _calloutIds.Remove(previous);
+                    _calloutActions[id] = action;
+                    _calloutIds[action] = id;
+                    if (!_calloutOriginal.ContainsKey(id)) _calloutOriginal[id] = text;
+                }
                 entries.Add(new {id = id, name = trigger.Name ?? "", fight = fight, text = text});
                 index++;
             }
@@ -383,7 +391,7 @@ static class Program
         try { a.UseTTSTextExpression = val ?? ""; } catch (Exception ex) { Err("[host] ApplyCallout: " + ex.Message); }
     }
 
-    static void EmitCallout(string value)
+    static void EmitCallout(string value, Triggernometry.Action action)
     {
         if (string.IsNullOrWhiteSpace(value)) return;
         string speech = value, display = value;
@@ -396,8 +404,11 @@ static class Program
                 display = value.Substring(end + displaySeparator.Length);
             }
         }
+        string id = null;
+        if (action != null)
+            lock (_coLock) { _calloutIds.TryGetValue(action, out id); }
         Interlocked.Increment(ref calloutCount);
-        Out(JsonSerializer.Serialize(new { t = "callout", tts = speech, text = display }, jsonOptions));
+        Out(JsonSerializer.Serialize(new { t = "callout", tts = speech, text = display, id = id }, jsonOptions));
     }
 
     static FakeCombatant ParseCombatant(JsonElement c)

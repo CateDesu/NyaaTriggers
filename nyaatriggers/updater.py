@@ -2,6 +2,7 @@
 Windows applies staged updates after exit and rolls back failed starts."""
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import os
@@ -14,6 +15,7 @@ import tarfile
 import tempfile
 import time
 import threading
+import urllib.parse
 import urllib.request
 import uuid
 import zipfile
@@ -41,8 +43,15 @@ _REJECTED_NAME   = ".nyaa-update-rejected"
 _STAGED_VERSION_NAME = ".nyaa-update-version"
 _STAGING_PREFIX  = ".nyaa-update-"
 _STAGING_OWNER = ".nyaa-update-owner"
+_REPAIR_OWNER = ".nyaa-windows-repair-owner"
 _UPDATE_LOCK = ".nyaa-update.lock"
 _LINUX_PENDING = ".nyaa-linux-update"
+_WINDOWS_PENDING = ".nyaa-windows-update"
+_WINDOWS_VERIFIED = _WINDOWS_PENDING + ".verified"
+_WINDOWS_BOOT_WITNESS = _WINDOWS_PENDING + ".booted"
+_WINDOWS_VERIFICATION_MARKERS = (_WINDOWS_VERIFIED, _WINDOWS_VERIFIED + ".part")
+_WINDOWS_REPAIR = "Recover NyaaTriggers.cmd"
+_WINDOWS_REPAIR_CALLER = _WINDOWS_PENDING + ".caller"
 _MAX_DOWNLOAD_BYTES = 2 * 1024**3
 _MAX_RELEASE_BYTES = 4 << 20
 # Socket timeouts reset per byte, so bound total read time too.
@@ -203,12 +212,18 @@ def _parse_release(data: dict) -> Release:
         for a in raw_assets
         if isinstance(a, dict) and isinstance(a.get("name"), str) and a["name"]
         and isinstance(a.get("browser_download_url"), str) and a["browser_download_url"]
+        and urllib.parse.urlsplit(a["browser_download_url"]).scheme.lower() in ("http", "https")
     }
+    raw_html_url = data.get("html_url")
+    html_url = (
+        raw_html_url
+        if isinstance(raw_html_url, str) and urllib.parse.urlsplit(raw_html_url).scheme.lower() in ("http", "https")
+        else RELEASES_URL
+    )
     return Release(
         tag=tag,
         version=_strip_v(tag),
-        html_url=(data.get("html_url") or RELEASES_URL)
-                 if isinstance(data.get("html_url"), str) else RELEASES_URL,
+        html_url=html_url,
         body=data.get("body") if isinstance(data.get("body"), str) else "",
         assets=assets,
     )
@@ -228,7 +243,7 @@ def fetch_latest_release(timeout: int = 8, channel: str = "stable") -> Release:
             raise OSError("Release info timed out after 30 seconds.") from exc
         data = json.loads(body)
     except urllib.error.HTTPError as exc:
-        # Cache both primary and secondary rate limits. HTTPError also needs closing.
+        # Close the response and signal either kind of rate limit to the caller.
         exc.close()
         if exc.code == 429 or (exc.code == 403 and (exc.headers.get("X-RateLimit-Remaining") == "0"
                                                    or "Retry-After" in exc.headers)):
@@ -537,15 +552,40 @@ def _stale_cactbot_conflicts(detail: str) -> list[str]:
     return paths
 
 
+def _restore_untracked(repo_dir: Path, backup: Path, moved: list[str]) -> None:
+    """Keep any file that cannot be restored in its backup directory."""
+    for rel in reversed(moved):
+        dst = repo_dir / rel
+        try:
+            # A relative symlink can be dangling while it is in the backup.
+            if dst.exists() or dst.is_symlink():
+                continue
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            os.replace(backup / rel, dst)
+        except OSError:
+            continue
+    for directory in (backup / "timelines", backup):
+        try:
+            directory.rmdir()
+        except OSError:
+            pass
+
+
 def _preserve_untracked(repo_dir: Path, rel_paths: list[str]) -> Path:
     """Move conflicting downloads aside without discarding local edits."""
     backup_root = repo_dir / ".nyaa-timeline-backups"
     backup_root.mkdir(exist_ok=True)
     backup = Path(tempfile.mkdtemp(prefix="update-", dir=backup_root))
-    for rel in rel_paths:
-        saved = backup / rel
-        saved.parent.mkdir(parents=True, exist_ok=True)
-        os.replace(repo_dir / rel, saved)
+    moved: list[str] = []
+    try:
+        for rel in rel_paths:
+            saved = backup / rel
+            saved.parent.mkdir(parents=True, exist_ok=True)
+            os.replace(repo_dir / rel, saved)
+            moved.append(rel)
+    except BaseException:
+        _restore_untracked(repo_dir, backup, moved)
+        raise
     return backup
 
 
@@ -566,7 +606,8 @@ def _recover_git_rewrite(repo_dir: Path, detail: str) -> str | None:
     def git(*args):
         result = subprocess.run(
             ["git", "-C", str(repo_dir), *args], capture_output=True, text=True,
-            timeout=30, encoding="utf-8", errors="replace", env=_git_env())
+            timeout=30, encoding="utf-8", errors="replace",
+            env={**_git_env(), "LC_ALL": "C"})
         if result.returncode:
             raise RuntimeError(result.stderr.strip() or "git command failed")
         return result.stdout.strip()
@@ -581,15 +622,64 @@ def _recover_git_rewrite(repo_dir: Path, detail: str) -> str | None:
             return None
         head = git("rev-parse", "HEAD")
         target = git("rev-parse", "@{upstream}")
-        published = git("reflog", "show", "-n", "50", "--format=%H", upstream).splitlines()
-        published.append(git("rev-parse", f"{upstream}@{{1}}"))
+        entries = git("reflog", "show", "-n", "50", "--format=%H", upstream).splitlines()
+        published = set(entries)
+        if entries:
+            try:
+                published.add(git("rev-parse", f"{upstream}@{{{len(entries)}}}"))
+            except RuntimeError:
+                pass
         if head == target or head not in published:
             return None
         backup = f"refs/nyaa-update-backups/{uuid.uuid4().hex}"
         git("update-ref", backup, head, "")
-        # Keep local files if they appeared while fetching.
-        git("reset", "--keep", target)
-        return f"Updated after upstream history changed. Previous checkout saved at {backup}."
+        saved_timelines = None
+        cleared = 0
+        moved: list[str] = []
+        try:
+            # Keep local files if they appeared while fetching.
+            try:
+                git("reset", "--keep", target)
+            except RuntimeError as exc:
+                err_text = str(exc)
+                if "would be overwritten" not in err_text:
+                    raise
+                untracked = set(git("ls-files", "--others", "--exclude-standard").splitlines())
+                incoming = set(git("ls-tree", "-r", "--name-only", target).splitlines())
+                incoming_dirs = {
+                    "/".join(parts[:i])
+                    for path in incoming
+                    for parts in (path.split("/"),)
+                    for i in range(1, len(parts))
+                }
+                colliding = []
+                for path in sorted(untracked):
+                    parts = path.split("/")
+                    ancestors = {"/".join(parts[:i]) for i in range(1, len(parts))}
+                    if path in incoming or path in incoming_dirs or (ancestors & incoming):
+                        colliding.append(path)
+                if (not colliding or not all(
+                        re.fullmatch(r"timelines/[a-z0-9][a-z0-9_-]*\.cactbot\.txt", p)
+                        for p in colliding)):
+                    raise
+                saved_timelines = _preserve_untracked(repo_dir, colliding)
+                moved = list(colliding)
+                cleared = len(colliding)
+                git("reset", "--keep", target)
+        except Exception:
+            if saved_timelines is not None and moved:
+                _restore_untracked(repo_dir, saved_timelines, moved)
+            try:
+                git("update-ref", "-d", backup)
+            except (OSError, RuntimeError, subprocess.SubprocessError):
+                pass
+            raise
+        msg = f"Updated after upstream history changed. Previous checkout saved at {backup}."
+        if cleared:
+            plural = "s" if cleared != 1 else ""
+            msg = (f"Saved {cleared} stale cactbot timeline download{plural} "
+                   f"that blocked the pull to {saved_timelines}.\n\n" + msg)
+        return msg
     except (OSError, RuntimeError, subprocess.SubprocessError):
         return None
 
@@ -737,7 +827,7 @@ def _apply_frozen_linux(tar_path: Path, dest_dir: Path,
                         exe_name: str | None) -> tuple[bool, str]:
     """Preserve user data and leave backups for next-launch cleanup. Return success and detail."""
     dest_dir = (dest_dir or install_dir()).resolve()
-    exe_name = exe_name or Path(sys.executable).name
+    exe_name = exe_name or Path(sys.executable).resolve().name
     if Path(exe_name).name != exe_name or exe_name in ("", ".", "..", "_internal") or "\n" in exe_name:
         return False, "Invalid executable filename"
     if not os.access(dest_dir, os.W_OK):
@@ -857,11 +947,43 @@ def _dir_writable(d: Path) -> bool:
         return False
 
 
+@dataclass(frozen=True)
+class _WindowsHandoff:
+    process: subprocess.Popen
+    staging: Path
+    dest_dir: Path
+
+
+_windows_handoff: _WindowsHandoff | None = None
+_windows_handoff_lock = threading.Lock()
+
+
 def apply_frozen_windows(zip_path: Path, dest_dir: Path | None = None,
                          exe_name: str | None = None, version: str = "") -> tuple[bool, str]:
-    """Stage a Windows update. __windows_handoff__ requires the caller to quit promptly."""
+    """Stage a Windows update. The caller must quit or cancel the helper."""
+    global _windows_handoff
+    if not _windows_handoff_lock.acquire(blocking=False):
+        return False, "A Windows update is already in progress."
+    try:
+        if _windows_handoff is not None:
+            if _windows_handoff.process.poll() is None:
+                return False, "A Windows update helper is still waiting. Keep NyaaTriggers open and try again."
+            _remove_cancelled_windows_staging(_windows_handoff)
+            _windows_handoff = None
+        return _stage_windows_update(zip_path, dest_dir, exe_name, version)
+    finally:
+        _windows_handoff_lock.release()
+
+
+def _stage_windows_update(zip_path: Path, dest_dir: Path | None,
+                          exe_name: str | None, version: str) -> tuple[bool, str]:
+    global _windows_handoff
     dest_dir = (dest_dir or install_dir()).resolve()
-    exe_name = exe_name or Path(sys.executable).name
+    if (dest_dir / _WINDOWS_PENDING).exists():
+        cleanup_old_backups(dest_dir)
+    if (dest_dir / _WINDOWS_PENDING).exists():
+        return False, f"Finish the pending repair with {_WINDOWS_REPAIR} before updating again."
+    exe_name = exe_name or Path(sys.executable).resolve().name
     if not _valid_windows_exe_name(exe_name):
         return False, "Invalid executable filename"
     if not _dir_writable(dest_dir):
@@ -914,6 +1036,7 @@ def apply_frozen_windows(zip_path: Path, dest_dir: Path | None = None,
                 return False, ("The staged updater was blocked from starting "
                                "(antivirus may have quarantined it). Please use the "
                                "manual download.")
+        _windows_handoff = _WindowsHandoff(proc, staging, dest_dir)
         return True, "__windows_handoff__"
     except Exception as exc:  # noqa: BLE001
         if staging is not None:
@@ -921,11 +1044,66 @@ def apply_frozen_windows(zip_path: Path, dest_dir: Path | None = None,
         return False, f"Could not stage the update: {exc}"
 
 
+def windows_handoff_exited() -> bool:
+    """Return True if a tracked Windows update helper already exited."""
+    with _windows_handoff_lock:
+        return _windows_handoff is not None and _windows_handoff.process.poll() is not None
+
+
+def cancel_windows_handoff() -> bool:
+    """Confirm helper exit before abandoning a handoff with pending saves."""
+    global _windows_handoff
+    if not _windows_handoff_lock.acquire(blocking=False):
+        return False
+    try:
+        handoff = _windows_handoff
+        if handoff is None:
+            return True
+        proc = handoff.process
+        try:
+            if proc.poll() is None:
+                try:
+                    proc.terminate()
+                except OSError:
+                    # Windows raises PermissionError when the process exits mid call.
+                    pass
+            proc.wait(timeout=5)
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+        _windows_handoff = None
+        _remove_cancelled_windows_staging(handoff)
+        return True
+    finally:
+        _windows_handoff_lock.release()
+
+
+def _remove_cancelled_windows_staging(handoff: _WindowsHandoff) -> None:
+    staging, dest_dir = handoff.staging, handoff.dest_dir
+    try:
+        with _update_lock(dest_dir):
+            # A repair command or partial journal can outlive its helper.
+            repair_files = (_WINDOWS_PENDING, _WINDOWS_PENDING + ".part", _WINDOWS_REPAIR,
+                            *_WINDOWS_VERIFICATION_MARKERS, _WINDOWS_BOOT_WITNESS)
+            if ((staging / _REPAIR_OWNER).exists()
+                    or any((dest_dir / name).exists() for name in repair_files)):
+                return
+            owner = staging / _STAGING_OWNER
+            if not staging.is_symlink() and owner.read_text(encoding="utf-8") == str(dest_dir):
+                shutil.rmtree(staging)
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError) as exc:
+        _log_update(dest_dir, f"could not clean up cancelled Windows update staging: {exc}")
+
+
 def _wait_for_pid_exit(pid: int, timeout: float = 90.0) -> bool:
     """Use a Windows handle or tasklist to confirm exit. Return False on timeout."""
     if pid <= 0:
         return True
     deadline = time.monotonic() + timeout
+    k32 = None
+    _SYNCHRONIZE = 0x00100000
+    _WAIT_OBJECT_0 = 0x00000000
     # The wait handle tracks the original process even if its PID is reused.
     try:
         import ctypes
@@ -937,8 +1115,6 @@ def _wait_for_pid_exit(pid: int, timeout: float = 90.0) -> bool:
         k32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
         k32.CloseHandle.restype = wintypes.BOOL
         k32.CloseHandle.argtypes = [wintypes.HANDLE]
-        _SYNCHRONIZE = 0x00100000
-        _WAIT_OBJECT_0 = 0x00000000
         handle = k32.OpenProcess(_SYNCHRONIZE, False, pid)
         if handle:
             try:
@@ -950,22 +1126,53 @@ def _wait_for_pid_exit(pid: int, timeout: float = 90.0) -> bool:
                 time.sleep(1.5)   # grace for handle and lock release
                 return True
             return False
-        # An OpenProcess failure does not prove exit. Confirm through tasklist.
+        if ctypes.get_last_error() == 87:  # ERROR_INVALID_PARAMETER: process already exited
+            time.sleep(1.5)
+            return True
+        # An access error does not prove exit. Confirm through tasklist and OpenProcess retries.
     except Exception:  # noqa: BLE001
-        pass
+        k32 = None
+    info_prefixes = tuple(p.casefold() for p in (
+        "INFO:", "INFO :", "INFORMATION:", "INFORMACIÓN:", "INFORMAÇÕES:",
+        "INFORMAZIONI:", "INFORMACJA:", "INFORMACE:", "INFORMÁCIE:",
+        "INFORMAȚII:", "INFORMASJON:", "ИНФОРМАЦИЯ:", "ІНФОРМАЦІЯ:",
+        "BILGI:", "BİLGİ:", "TIEDOT:", "TÁJÉKOZTATÁS:", "ΠΛΗΡΟΦΟΡΙΕΣ:",
+        "THÔNG TIN:", "ข้อมูล:",
+        "情報:", "情報：", "信息:", "信息：", "資訊:", "資訊：", "정보:", "정보：",
+    ))
+    tasklist_enc = "oem" if os.name == "nt" else "utf-8"
     while time.monotonic() < deadline:
+        if k32 is not None:
+            try:
+                handle = k32.OpenProcess(_SYNCHRONIZE, False, pid)
+                if handle:
+                    try:
+                        remaining = max(0, int((deadline - time.monotonic()) * 1000))
+                        res = k32.WaitForSingleObject(handle, remaining)
+                    finally:
+                        k32.CloseHandle(handle)
+                    if res == _WAIT_OBJECT_0:
+                        time.sleep(1.5)
+                        return True
+                    return False
+                if ctypes.get_last_error() == 87:
+                    time.sleep(1.5)
+                    return True
+            except Exception:  # noqa: BLE001
+                pass
         try:
             r = subprocess.run(
                 ["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
-                capture_output=True, text=True, timeout=10,
+                capture_output=True, text=True, encoding=tasklist_enc,
+                errors="replace", timeout=10,
                 creationflags=_CREATE_NO_WINDOW,
             )
         except Exception:  # noqa: BLE001
             time.sleep(3.0)
             continue
         out = (r.stdout or "").lstrip()
-        # Localized tasklist INFO permits a space before the colon.
-        if r.returncode == 0 and (not out or out.startswith(("INFO:", "INFO :"))):
+        # Localized tasklist INFO lines report no matching process.
+        if r.returncode == 0 and (not out or out.casefold().startswith(info_prefixes)):
             time.sleep(1.5)
             return True
         time.sleep(0.5)
@@ -982,12 +1189,24 @@ def _retry_locked(fn, attempts: int = 30, delay: float = 0.5):
             time.sleep(delay)
 
 
+def _copy_windows_runtime(src: Path, dst: Path) -> None:
+    # copytree aggregates per-file errors, so retry file locks before aggregation.
+    def copy_file(source, target):
+        return _retry_locked(lambda: shutil.copy2(source, target))
+
+    _retry_locked(lambda: shutil.copytree(src, dst, dirs_exist_ok=True, copy_function=copy_file))
+
+
+def _runtime_looks_intact(internal: Path) -> bool:
+    try:
+        return internal.is_dir() and any(internal.iterdir())
+    except OSError:
+        return False
+
+
 def _install_looks_intact(dest_dir: Path, exe_dst: Path) -> bool:
     try:
-        internal = dest_dir / "_internal"
-        if not exe_dst.exists() or not internal.is_dir():
-            return False
-        return any(internal.iterdir())
+        return exe_dst.is_file() and _runtime_looks_intact(dest_dir / "_internal")
     except OSError:
         return False
 
@@ -1002,14 +1221,17 @@ def _relaunch_installed(exe_dst: Path, dest_dir: Path):
     return None
 
 
-def _relaunch_and_verify(exe_dst: Path, dest_dir: Path, grace: float = 25.0) -> bool:
-    """Accept a fresh boot marker or a process still alive at the deadline.
+def _relaunch_and_verify(exe_dst: Path, dest_dir: Path, grace: float = 25.0,
+                         *, before_launch: Callable[[], None] | None = None) -> bool:
+    """Accept a matching boot marker or a process still running at the deadline.
     Never kill a process still starting."""
     marker = Path(dest_dir) / _BOOT_OK_MARKER
     try:
         _retry_locked(lambda: marker.unlink(missing_ok=True), attempts=3, delay=0.2)
     except OSError:
         return False
+    if before_launch is not None:
+        before_launch()
     proc = _relaunch_installed(exe_dst, dest_dir)
     if proc is None:
         return False
@@ -1023,51 +1245,411 @@ def _relaunch_and_verify(exe_dst: Path, dest_dir: Path, grace: float = 25.0) -> 
             return False
 
     deadline = time.monotonic() + grace
-    while time.monotonic() < deadline:
+    while True:
         if confirmed():
             return True
         if proc.poll() is not None:     # Allow time for the marker after process exit.
             time.sleep(0.3)
             return confirmed()
-        time.sleep(0.25)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(0.25, remaining))
     _log_update(dest_dir, "new build is still running without a boot marker")
     return True
 
 
-def _rollback_windows_update(internal_swapped: bool, exe_swapped: bool,
-                             internal_dst: Path, internal_bak: Path, internal_new: Path,
-                             exe_dst: Path, exe_bak: Path, exe_new: Path) -> None:
-    """Restore executable and runtime backups without raising."""
+def _windows_recovery_note(data: dict) -> str:
+    return ("The Windows update is pending. If NyaaTriggers cannot start, close it\n"
+            "and run Recover NyaaTriggers.cmd in this folder. It uses the retained\n"
+            "staged runtime to restore the previous executable and runtime together.\n"
+            "Run it again if repair is interrupted. Keep staging and both backups:\n"
+            f"    {data['exe_backup']}\n    {data['internal_backup']}\n"
+            f"Previous executable:\n    {data['exe']}\n"
+            "Do not delete this note or the recovery files until repair succeeds.\n")
+
+
+def _write_recovery_file(path: Path, text: str) -> None:
+    with path.open("w", encoding="utf-8") as output:
+        output.write(text)
+        output.flush()
+        os.fsync(output.fileno())
+
+
+def _write_windows_recovery(dest_dir: Path, staging: Path,
+                            exe_dst: Path, exe_bak: Path, internal_bak: Path) -> None:
+    """Publish repair instructions before moving the only installed runtime."""
+    data = {"exe": exe_dst.name, "exe_backup": exe_bak.name,
+            "internal_backup": internal_bak.name}
+    helper = str(staging / exe_dst.name)
+    arg_line = subprocess.list2cmdline(["--repair-update", "--dest", str(dest_dir)])
+    script = (
+        "try { $psi = New-Object System.Diagnostics.ProcessStartInfo -ErrorAction Stop; "
+        f"$psi.FileName = @'\n{helper}\n'@\n"
+        f"$psi.Arguments = @'\n{arg_line}\n'@\n"
+        "try { "
+        '$process = Get-CimInstance Win32_Process -Filter "ProcessId = $PID" -ErrorAction Stop; '
+        "$parent = Get-Process -Id $process.ParentProcessId -ErrorAction Stop; "
+        "if ($parent.ProcessName -eq 'cmd') { "
+        "$created = $parent.StartTime.ToFileTimeUtc(); "
+        '$psi.Arguments += " --caller-pid $($parent.Id) --caller-created $created" '
+        "} } catch { }; "
+        "$psi.UseShellExecute = $false; "
+        "$p = [System.Diagnostics.Process]::Start($psi); "
+        "$p.WaitForExit(); "
+        "if ($p.ExitCode -lt 0) { exit 1 }; "
+        "exit $p.ExitCode "
+        "} catch { Write-Error $_; exit 1 }"
+    )
+    encoded = base64.b64encode(script.encode("utf-16le")).decode("ascii")
+    command = ('@echo off\n(\n'
+               f'powershell.exe -NoProfile -NonInteractive -EncodedCommand {encoded}\n'
+               'if errorlevel 1 (\n'
+               '    echo Repair did not finish. Check RECOVER.txt and nyaatriggers-update.log.\n'
+               '    pause\n'
+               '    exit /b 1\n'
+               ')\n'
+               'echo Recovery finished.\n'
+               'pause\n'
+               'exit /b 0\n)\n')
+    for name, text in (("RECOVER.txt.part", _windows_recovery_note(data)),
+                       (_WINDOWS_PENDING + ".part", json.dumps(data)),
+                       (_WINDOWS_REPAIR, command)):
+        _retry_locked(lambda n=name, t=text: _write_recovery_file(dest_dir / n, t))
+    if not (dest_dir / "RECOVER.txt").exists():
+        _retry_locked(lambda: os.replace(dest_dir / "RECOVER.txt.part", dest_dir / "RECOVER.txt"))
+    _retry_locked(lambda: os.replace(dest_dir / (_WINDOWS_PENDING + ".part"), dest_dir / _WINDOWS_PENDING))
+
+
+def _discard_inactive_windows_recovery(dest_dir: Path, data: dict | None = None) -> None:
+    if (dest_dir / _WINDOWS_PENDING).exists():
+        return
+    if data is None and any((dest_dir / name).exists() for name in _WINDOWS_VERIFICATION_MARKERS):
+        return
+    journal_part = dest_dir / (_WINDOWS_PENDING + ".part")
+    witness = None
+    witness_active = False
+    if data is None:
+        data = _read_windows_recovery_marker(dest_dir, journal_part.name)
+        if data is not None and not _install_looks_intact(dest_dir, dest_dir / data["exe"]):
+            return
+        witness = _read_windows_recovery_marker(dest_dir, _WINDOWS_BOOT_WITNESS)
+        if (dest_dir / _WINDOWS_BOOT_WITNESS).exists():
+            if witness is None or not _install_looks_intact(dest_dir, dest_dir / witness["exe"]):
+                return
+            witness_active = True
+    notes = [record for record in (data, witness) if record is not None]
+    if notes:
+        note = dest_dir / "RECOVER.txt"
+        expected_notes = [_windows_recovery_note(record) for record in notes]
+        max_len = max(len(text) for text in expected_notes)
+        try:
+            with note.open(encoding="utf-8", errors="replace") as stream:
+                authored = stream.read(max_len + 1) in expected_notes
+        except FileNotFoundError:
+            authored = False
+        if authored:
+            note.unlink(missing_ok=True)
+    caller_path = dest_dir / _WINDOWS_REPAIR_CALLER
+    caller = _read_windows_recovery_marker(dest_dir, caller_path.name)
+    artifacts = ["RECOVER.txt.part", journal_part.name]
+    if witness_active:
+        artifacts.append(_WINDOWS_BOOT_WITNESS)
+    if caller is None or not _windows_caller_alive(caller.get("caller_pid"), caller.get("caller_created")):
+        artifacts[:0] = [_WINDOWS_REPAIR, caller_path.name]
+    for name in artifacts:
+        path = dest_dir / name
+        if path.exists():
+            path.unlink(missing_ok=True)
+
+
+def _windows_recovery_data(dest_dir: Path, name: str = _WINDOWS_PENDING) -> dict:
+    data = json.loads((dest_dir / name).read_text(encoding="utf-8"))
+    if not _valid_windows_exe_name(data["exe"]):
+        raise ValueError("Invalid recovery executable")
+    for key, prefix in (("exe_backup", data["exe"] + "."),
+                        ("internal_backup", "_internal.")):
+        name = data[key]
+        if (not isinstance(name, str) or Path(name).name != name
+                or PureWindowsPath(name).name != name or not name.startswith(prefix)
+                or not name.endswith(_BACKUP_SUFFIX)):
+            raise ValueError("Invalid recovery backup")
+    return data
+
+
+def _read_windows_recovery_marker(dest_dir: Path, name: str) -> dict | None:
     try:
-        if exe_swapped and exe_bak.exists():
-            if exe_dst.exists():
-                _force_remove(exe_new)
-                try:
-                    os.replace(exe_dst, exe_new)
-                except OSError:
-                    pass
-            _retry_locked(lambda: os.replace(exe_bak, exe_dst))
-    except Exception as exc:  # noqa: BLE001
-        _log_update(exe_dst.parent,
-                    f"rollback failed to restore {exe_bak.name} ({exc}); "
-                    "the install is broken, see RECOVER.txt")
-        _drop_recover_note(exe_dst.parent, exe_bak, exe_dst.name)
+        return _windows_recovery_data(dest_dir, name)
+    except (FileNotFoundError, ValueError, KeyError, TypeError):
+        return None
+
+
+def _windows_caller_alive(pid: int | None, created: int | None) -> bool:
+    if (os.name != "nt" or type(pid) is not int or type(created) is not int
+            or not 0 < pid <= 0xffffffff or not 0 < created <= 0xffffffffffffffff):
+        return False
+
+    import ctypes
+    from ctypes import wintypes
+
+    api = ctypes.WinDLL("kernel32", use_last_error=True)
+    api.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+    api.OpenProcess.restype = wintypes.HANDLE
+    api.GetProcessTimes.argtypes = (wintypes.HANDLE, *((ctypes.POINTER(wintypes.FILETIME),) * 4))
+    api.GetProcessTimes.restype = wintypes.BOOL
+    api.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+    api.WaitForSingleObject.restype = wintypes.DWORD
+    api.CloseHandle.argtypes = (wintypes.HANDLE,)
+    api.CloseHandle.restype = wintypes.BOOL
+    query_limited_information = 0x1000
+    synchronize = 0x100000
+    handle = api.OpenProcess(query_limited_information | synchronize, False, pid)
+    if not handle:
+        # Access errors cannot confirm that the interpreter has exited.
+        return ctypes.get_last_error() != 87  # ERROR_INVALID_PARAMETER
     try:
-        if internal_swapped and internal_bak.exists():
-            if internal_dst.exists():
-                _force_remove(internal_new)
-                try:
-                    os.replace(internal_dst, internal_new)
-                except OSError:
-                    pass
-            _retry_locked(lambda: os.replace(internal_bak, internal_dst))
-    except Exception as exc:  # noqa: BLE001
-        _log_update(internal_dst.parent,
-                    f"rollback failed to restore {internal_bak.name} ({exc}); "
-                    "the install is broken, see RECOVER.txt")
-        _drop_recover_note(internal_dst.parent, internal_bak, "_internal")
+        start, end, kernel, user = (wintypes.FILETIME() for _ in range(4))
+        if api.GetProcessTimes(handle, ctypes.byref(start), ctypes.byref(end),
+                               ctypes.byref(kernel), ctypes.byref(user)):
+            filetime = (start.dwHighDateTime << 32) | start.dwLowDateTime
+            if filetime != created:
+                return False
+        return api.WaitForSingleObject(handle, 0) != 0  # WAIT_OBJECT_0
+    finally:
+        api.CloseHandle(handle)
+
+
+def _release_windows_staging(dest_dir: Path, staging_root: Path) -> None:
+    staging = _update_staging_dir(dest_dir, staging_root)
+    if staging is not None and (staging / _REPAIR_OWNER).exists():
+        try:
+            _retry_locked(lambda: (staging / _REPAIR_OWNER).rename(staging / _STAGING_OWNER))
+        except OSError:
+            pass  # Current builds can sweep either owner file.
+
+
+def _retire_verified_windows_recovery(dest_dir: Path) -> bool:
+    pending = dest_dir / _WINDOWS_PENDING
+    journal = _windows_recovery_data(dest_dir) if pending.exists() else None
+    for marker in _WINDOWS_VERIFICATION_MARKERS:
+        data = _read_windows_recovery_marker(dest_dir, marker)
+        if data is not None and (journal is None or journal == data):
+            break
+    else:
+        marker = _WINDOWS_BOOT_WITNESS
+        data = _read_windows_recovery_marker(dest_dir, marker)
+        if journal is None or journal != data:
+            return False
+    if not _install_looks_intact(dest_dir, dest_dir / data["exe"]):
+        return False
+    if marker == _WINDOWS_BOOT_WITNESS:
+        # Keep a recovery record if retirement is interrupted again.
+        _retry_locked(lambda: os.replace(pending, dest_dir / _WINDOWS_VERIFIED))
+    elif journal is not None:
+        pending_part = dest_dir / (_WINDOWS_PENDING + ".part")
+        try:
+            _retry_locked(lambda: os.replace(pending, pending_part))
+        except OSError:
+            _retry_locked(lambda: pending.unlink(missing_ok=True))
+    if not _install_looks_intact(dest_dir, dest_dir / data["exe"]):
+        return False
+    _discard_inactive_windows_recovery(dest_dir, data)
+    if (dest_dir / _LINUX_PENDING).exists():
+        return True
+    backups = (data["exe_backup"], data["internal_backup"])
+    try:
+        note = (dest_dir / "RECOVER.txt").read_text(encoding="utf-8", errors="replace").casefold()
+    except FileNotFoundError:
+        note = ""
+    if not any(name.casefold() in note for name in backups):
+        for name in backups:
+            _force_remove(dest_dir / name)
+        if any((dest_dir / name).exists() for name in backups):
+            return True
+    for name in (_WINDOWS_BOOT_WITNESS, *reversed(_WINDOWS_VERIFICATION_MARKERS)):
+        (dest_dir / name).unlink(missing_ok=True)
+    return True
+
+
+def _clear_windows_recovery(dest_dir: Path, staging_root: Path) -> None:
+    # Persist the verified generation before touching the live journal.
+    verified = dest_dir / _WINDOWS_VERIFIED
+    part = dest_dir / (_WINDOWS_VERIFIED + ".part")
+    data = _windows_recovery_data(dest_dir)
+    serialized = json.dumps(data)
+    try:
+        _retry_locked(lambda: _write_recovery_file(dest_dir / _WINDOWS_BOOT_WITNESS, serialized))
+    except OSError as exc:
+        _log_update(dest_dir, f"could not record Windows boot witness: {exc}")
+    if not _install_looks_intact(dest_dir, dest_dir / data["exe"]):
+        return
+    try:
+        _retry_locked(lambda: _write_recovery_file(part, serialized))
+    except OSError:
+        # The live journal already contains the complete generation record.
+        _retry_locked(lambda: os.replace(dest_dir / _WINDOWS_PENDING, verified))
+    else:
+        try:
+            _retry_locked(lambda: os.replace(part, verified))
+        except OSError:
+            # A complete matching part also proves this generation booted.
+            pass
+    try:
+        _retire_verified_windows_recovery(dest_dir)
+    except OSError as exc:
+        if (dest_dir / _WINDOWS_PENDING).exists():
+            raise
+        _log_update(dest_dir, f"verified startup; recovery cleanup will retry: {exc}")
+    finally:
+        if (not (dest_dir / _WINDOWS_PENDING).exists()
+                and _install_looks_intact(dest_dir, dest_dir / data["exe"])):
+            _release_windows_staging(dest_dir, staging_root)
+
+
+def _restore_windows_pair(dest_dir: Path, data: dict | None = None) -> bool:
+    if data is None:
+        data = _windows_recovery_data(dest_dir)
+    attempt = uuid.uuid4().hex
+    prepared = []
+    moved = []
+    try:
+        for target, backup in ((data["exe"], data["exe_backup"]),
+                               ("_internal", data["internal_backup"])):
+            dst, bak = dest_dir / target, dest_dir / backup
+            copy = dest_dir / f"{backup}.{attempt}.restore{_BACKUP_SUFFIX}"
+            displaced = dest_dir / f"{backup}.{attempt}.displaced{_BACKUP_SUFFIX}"
+            if target == "_internal":
+                # Publication can precede the first runtime move.
+                if not bak.exists() and _runtime_looks_intact(dst):
+                    continue
+                valid = _runtime_looks_intact(bak)
+            else:
+                valid = bak.is_file()
+            if not valid:
+                raise OSError(f"Missing or incomplete recovery backup: {backup}")
+            prepared.append((dst, copy, displaced))
+            if target == "_internal":
+                _copy_windows_runtime(bak, copy)
+            else:
+                _retry_locked(lambda: shutil.copy2(bak, copy))
+
+        for dst, copy, displaced in prepared:
+            if dst.exists():
+                _retry_locked(lambda: os.replace(dst, displaced))
+            else:
+                displaced = None
+            moved.append((dst, copy, displaced))
+            _retry_locked(lambda: os.replace(copy, dst))
+    except OSError as exc:
+        _log_update(dest_dir, f"rollback failed to restore the install: {exc}; see RECOVER.txt")
+        for dst, copy, displaced in reversed(moved):
+            try:
+                if dst.exists():
+                    _retry_locked(lambda: os.replace(dst, copy))
+                if displaced is not None:
+                    _retry_locked(lambda: os.replace(displaced, dst))
+            except OSError as restore_exc:
+                _log_update(dest_dir, f"could not reinstate {dst.name}: {restore_exc}; see RECOVER.txt")
+        return False
+    else:
+        for _, _, displaced in moved:
+            if displaced is not None:
+                _force_remove(displaced)
+        return True
+    finally:
+        for _, copy, _ in prepared:
+            _force_remove(copy)
+
+
+def _windows_binary_occupied(exe_path: Path) -> bool:
+    if os.name != "nt":
+        return False
+
+    def probe() -> None:
+        with exe_path.open("r+b"):
+            pass
+    try:
+        _retry_locked(probe, attempts=6, delay=0.25)
+    except FileNotFoundError:
+        pass  # An interrupted restore may have moved the executable aside.
+    except OSError:
+        return True
+    return False
+
+
+def repair_windows_update(dest_dir: Path, *, caller_pid: int | None = None,
+                          caller_created: int | None = None) -> bool:
+    """Run from the retained staged helper, independent of installed _internal."""
+    from nyaatriggers.instance_lock import InstanceLock
+
+    dest_dir = dest_dir.resolve()
+    try:
+        with _update_lock(dest_dir):
+            pending = dest_dir / _WINDOWS_PENDING
+            markers = (*_WINDOWS_VERIFICATION_MARKERS, _WINDOWS_BOOT_WITNESS)
+            source = _WINDOWS_PENDING if pending.exists() else None
+            data = _windows_recovery_data(dest_dir) if source else None
+            if source is None:
+                for name in markers:
+                    record = _read_windows_recovery_marker(dest_dir, name)
+                    if record is not None:
+                        source, data = name, record
+                        break
+            if _windows_caller_alive(caller_pid, caller_created):
+                caller_data = data or _read_windows_recovery_marker(dest_dir, _WINDOWS_REPAIR_CALLER)
+                if caller_data is not None:
+                    caller_data = dict(caller_data, caller_pid=caller_pid, caller_created=caller_created)
+                    _write_recovery_file(dest_dir / _WINDOWS_REPAIR_CALLER, json.dumps(caller_data))
+            if _retire_verified_windows_recovery(dest_dir):
+                _release_windows_staging(dest_dir, install_dir())
+                return True
+            if data is None and any((dest_dir / name).exists() for name in markers):
+                return False
+            if data is None or (source == _WINDOWS_BOOT_WITNESS
+                                and _install_looks_intact(dest_dir, dest_dir / data["exe"])):
+                _discard_inactive_windows_recovery(dest_dir)
+                _release_windows_staging(dest_dir, install_dir())
+                return True
+            exe_dst = dest_dir / data["exe"]
+            instance = InstanceLock(dest_dir)
+            try:
+                if not instance.acquire(timeout=0.2) or _windows_binary_occupied(exe_dst):
+                    _log_update(dest_dir, "repair refused because the install could not be confirmed idle")
+                    return False
+                verified_before = source != _WINDOWS_PENDING or any(
+                    _read_windows_recovery_marker(dest_dir, name) == data for name in markers)
+                if verified_before and not (
+                        (dest_dir / data["exe_backup"]).is_file()
+                        and _runtime_looks_intact(dest_dir / data["internal_backup"])):
+                    _log_update(dest_dir, "verified recovery has incomplete backups")
+                    return False
+                if not pending.exists():
+                    pending_part = dest_dir / (_WINDOWS_PENDING + ".part")
+                    _retry_locked(lambda: _write_recovery_file(pending_part, json.dumps(data)))
+                    _retry_locked(lambda: os.replace(pending_part, pending))
+                # Previous boot evidence cannot verify the restored pair.
+                for name in markers:
+                    (dest_dir / name).unlink(missing_ok=True)
+                if not _restore_windows_pair(dest_dir):
+                    return False
+                if not _relaunch_and_verify(exe_dst, dest_dir, before_launch=instance.close):
+                    _log_update(dest_dir, "restored build did not confirm startup; recovery retained")
+                    return False
+            finally:
+                instance.close()
+            _clear_windows_recovery(dest_dir, install_dir())
+            _log_update(dest_dir, "repaired the previous Windows build")
+            return True
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        _log_update(dest_dir, f"repair did not finish: {exc}; recovery retained")
+        return False
+
+
+def _rollback_windows_update(dest_dir: Path, internal_new: Path, exe_new: Path) -> bool:
+    restored = _restore_windows_pair(dest_dir)
     _force_remove(internal_new)
     _force_remove(exe_new)
+    return restored
 
 
 def _log_update(dest_dir: Path, msg: str) -> None:
@@ -1132,37 +1714,44 @@ def _mark_rejected(dest_dir: Path, staging_root: Path) -> str:
     return version
 
 
-def _is_update_staging(dest_dir: Path, staging_root: Path) -> bool:
-    """Accept only updater staging beside the install or its extracted program root."""
+def _update_staging_dir(dest_dir: Path, staging_root: Path) -> Path | None:
+    """Find the staging sibling around the extracted program root."""
     for p in (staging_root, *staging_root.parents):
         if p.parent == dest_dir.parent:
-            return p.name.startswith(_STAGING_PREFIX)
-    return False
+            return p if p.name.startswith(_STAGING_PREFIX) else None
+    return None
 
 
 def _valid_windows_exe_name(name: str) -> bool:
     return (bool(name) and name not in (".", "..", "_internal")
-            and "\x00" not in name and PureWindowsPath(name).name == name
+            and "\x00" not in name and "\n" not in name and "\r" not in name
+            and PureWindowsPath(name).name == name
             and not PureWindowsPath(name).drive)
 
 
 def finish_windows_update(dest_dir: Path, staging_root: Path, old_pid: int,
                           exe_name: str) -> None:
+    entered = False
     try:
         with _update_lock(Path(dest_dir).resolve()):
+            entered = True
             _finish_windows_update(dest_dir, staging_root, old_pid, exe_name)
     except OSError as exc:
-        _log_update(dest_dir, f"could not lock the install folder; swap skipped: {exc}")
+        if not entered:
+            _log_update(dest_dir, f"could not lock the install folder; swap skipped: {exc}")
+        else:
+            _log_update(dest_dir, f"unexpected error finishing Windows update: {exc}")
 
 
 def _finish_windows_update(dest_dir: Path, staging_root: Path, old_pid: int,
                            exe_name: str) -> None:
     """Validate the handoff, wait for exit, then swap and verify startup.
-    Restore backups on failure without raising."""
+    Attempt rollback if the swap or startup verification fails."""
     dest_dir = Path(dest_dir).resolve()
     staging_root = Path(staging_root).resolve()
+    staging = _update_staging_dir(dest_dir, staging_root)
     if (old_pid <= 0 or not _valid_windows_exe_name(exe_name)
-            or not _is_update_staging(dest_dir, staging_root)):
+            or staging is None):
         _log_update(dest_dir, f"refused --apply-update: pid={old_pid}, staging "
                               f"{staging_root} is not a {_STAGING_PREFIX}* "
                               f"sibling of {dest_dir}")
@@ -1171,63 +1760,106 @@ def _finish_windows_update(dest_dir: Path, staging_root: Path, old_pid: int,
     new_exe = staging_root / exe_name
     internal_dst = dest_dir / "_internal"
     exe_dst = dest_dir / exe_name
-    pid = os.getpid()
-    internal_bak = dest_dir / f"_internal.{pid}{_BACKUP_SUFFIX}"
-    internal_new = dest_dir / f"_internal.{pid}.new{_BACKUP_SUFFIX}"
-    exe_bak = dest_dir / f"{exe_name}.{pid}{_BACKUP_SUFFIX}"
-    exe_new = dest_dir / f"{exe_name}.{pid}.new{_BACKUP_SUFFIX}"
+    generation = f"{os.getpid()}.{uuid.uuid4().hex}"
+    internal_bak = dest_dir / f"_internal.{generation}{_BACKUP_SUFFIX}"
+    internal_new = dest_dir / f"_internal.{generation}.new{_BACKUP_SUFFIX}"
+    exe_bak = dest_dir / f"{exe_name}.{generation}{_BACKUP_SUFFIX}"
+    exe_new = dest_dir / f"{exe_name}.{generation}.new{_BACKUP_SUFFIX}"
 
+    pending = dest_dir / _WINDOWS_PENDING
+    if pending.exists():
+        _log_update(dest_dir, "pending repair must finish before another update")
+        return
     if not _wait_for_pid_exit(old_pid):
         _log_update(dest_dir, f"old process {old_pid} did not exit in time; "
                               "swap skipped, install untouched")
         return
 
-    internal_swapped = False
-    exe_swapped = False
+    from nyaatriggers.instance_lock import InstanceLock
+
+    instance = InstanceLock(dest_dir)
     try:
-        _force_remove(internal_new)
-        # A retry must overwrite files left by a failed copy.
-        _retry_locked(lambda: shutil.copytree(new_internal, internal_new,
-                                              dirs_exist_ok=True))
-        _force_remove(exe_new)
-        _retry_locked(lambda: shutil.copy2(new_exe, exe_new))
+        if not instance.acquire(timeout=0.2) or _windows_binary_occupied(exe_dst):
+            _log_update(dest_dir, "install could not be confirmed idle; swap skipped")
+            return
+        retired = _retire_verified_windows_recovery(dest_dir)
+        if any((dest_dir / name).exists() for name in _WINDOWS_VERIFICATION_MARKERS):
+            _log_update(dest_dir, "verified recovery must finish before another update")
+            return
+        if not retired:
+            _discard_inactive_windows_recovery(dest_dir)
+        if (dest_dir / _WINDOWS_BOOT_WITNESS).exists():
+            _log_update(dest_dir, "boot witness retained; swap skipped")
+            return
 
-        if internal_dst.exists():
-            _retry_locked(lambda: os.replace(internal_dst, internal_bak))
-            internal_swapped = True
-        _retry_locked(lambda: os.replace(internal_new, internal_dst))
+        published = False
+        try:
+            _force_remove(internal_new)
+            _copy_windows_runtime(new_internal, internal_new)
+            _force_remove(exe_new)
+            _retry_locked(lambda: shutil.copy2(new_exe, exe_new))
 
-        if exe_dst.exists():
-            _force_remove(exe_bak)
+            if not _install_looks_intact(dest_dir, exe_dst):
+                raise OSError("Installed executable or runtime is missing")
             _retry_locked(lambda: shutil.copy2(exe_dst, exe_bak))
-            exe_swapped = True
-        _retry_locked(lambda: os.replace(exe_new, exe_dst))
-    except Exception as exc:  # noqa: BLE001
-        _log_update(dest_dir, f"swap failed ({exc}); rolled back")
-        _rollback_windows_update(internal_swapped, exe_swapped, internal_dst,
-                                 internal_bak, internal_new, exe_dst, exe_bak, exe_new)
-        if _install_looks_intact(dest_dir, exe_dst):
-            _relaunch_installed(exe_dst, dest_dir)
-        return
+            # Older builds sweep aged staging even while RECOVER.txt exists.
+            owner = staging / _STAGING_OWNER
+            if owner.exists():
+                _retry_locked(lambda: owner.rename(staging / _REPAIR_OWNER))
+            _write_windows_recovery(dest_dir, staging_root, exe_dst, exe_bak, internal_bak)
+            published = True
+            _retry_locked(lambda: os.replace(internal_dst, internal_bak))
+            _retry_locked(lambda: os.replace(internal_new, internal_dst))
+            _retry_locked(lambda: os.replace(exe_new, exe_dst))
+        except Exception as exc:  # noqa: BLE001
+            if not published:
+                _log_update(dest_dir, f"could not prepare the Windows update: {exc}")
+                for scratch in (internal_new, exe_new, exe_bak):
+                    _force_remove(scratch)
+                try:
+                    _discard_inactive_windows_recovery(dest_dir)
+                except OSError as cleanup_exc:
+                    _log_update(dest_dir, f"recovery cleanup will retry: {cleanup_exc}")
+                _release_windows_staging(dest_dir, staging_root)
+                if _install_looks_intact(dest_dir, exe_dst):
+                    instance.close()
+                    _relaunch_installed(exe_dst, dest_dir)
+                return
+            _log_update(dest_dir, f"swap failed ({exc}); attempting rollback")
+        else:
+            try:
+                booted = _relaunch_and_verify(exe_dst, dest_dir, before_launch=instance.close)
+            except Exception:  # noqa: BLE001
+                booted = False
+            if booted:
+                try:
+                    _clear_windows_recovery(dest_dir, staging_root)
+                except OSError as exc:
+                    _log_update(dest_dir, f"update applied, but recovery cleanup failed: {exc}")
+                _force_remove(dest_dir / _REJECTED_NAME)
+                _log_update(dest_dir, "update applied, keeping the new build")
+                return
+            if not instance.acquire(timeout=0.2) or _windows_binary_occupied(exe_dst):
+                _log_update(dest_dir, "install could not be confirmed idle; rollback skipped, recovery retained")
+                return
+            rejected = _mark_rejected(dest_dir, staging_root)
+            _log_update(dest_dir, f"the new build failed to boot; attempting rollback (rejected {rejected})")
 
-    try:
-        booted = _relaunch_and_verify(exe_dst, dest_dir)
-    except Exception:  # noqa: BLE001
-        booted = False
-    if booted:
-        _force_remove(dest_dir / _REJECTED_NAME)
-        _log_update(dest_dir, "update applied, keeping the new build")
-        return
-    try:
-        _rollback_windows_update(internal_swapped, exe_swapped, internal_dst,
-                                 internal_bak, internal_new, exe_dst, exe_bak, exe_new)
-    except Exception:  # noqa: BLE001
-        pass
-    rejected = _mark_rejected(dest_dir, staging_root)
-    _log_update(dest_dir, f"the new build failed to boot; rolled back "
-                          f"(rejected {rejected})")
-    if _install_looks_intact(dest_dir, exe_dst):
-        _relaunch_installed(exe_dst, dest_dir)
+        restored = _rollback_windows_update(dest_dir, internal_new, exe_new)
+        if restored and _install_looks_intact(dest_dir, exe_dst):
+            try:
+                verified = _relaunch_and_verify(exe_dst, dest_dir, before_launch=instance.close)
+            except Exception:  # noqa: BLE001
+                verified = False
+            if verified:
+                try:
+                    _clear_windows_recovery(dest_dir, staging_root)
+                except OSError as exc:
+                    _log_update(dest_dir, f"rolled-back build booted; recovery cleanup failed: {exc}")
+            else:
+                _log_update(dest_dir, "rolled-back build did not confirm startup; recovery retained")
+    finally:
+        instance.close()
     # Leave staging for the next launch because this process still holds its DLLs open.
 
 
@@ -1262,20 +1894,17 @@ def cleanup_old_backups(dest_dir: Path | None = None) -> None:
 def _cleanup_old_backups(dest_dir: Path) -> None:
     try:
         dest_dir = (dest_dir or install_dir()).resolve()
-        live_internal = dest_dir / "_internal"
         try:
-            internal_ok = live_internal.is_dir() and any(live_internal.iterdir())
+            if not _retire_verified_windows_recovery(dest_dir):
+                _discard_inactive_windows_recovery(dest_dir)
         except OSError:
-            internal_ok = False
-        # RECOVER.txt names backups still needed for manual recovery.
-        recover_pending = ((dest_dir / "RECOVER.txt").exists()
-                           or (dest_dir / _LINUX_PENDING).exists() or not internal_ok)
+            pass
+        recovery_files = ("RECOVER.txt", _LINUX_PENDING, _WINDOWS_PENDING, _WINDOWS_PENDING + ".part",
+                          *_WINDOWS_VERIFICATION_MARKERS, _WINDOWS_BOOT_WITNESS)
+        if (any((dest_dir / name).exists() for name in recovery_files)
+                or not _runtime_looks_intact(dest_dir / "_internal")):
+            return
         for entry in dest_dir.glob(f"*{_BACKUP_SUFFIX}"):
-            if recover_pending:
-                continue
-            # The shell launcher restores runtime backups before Python starts.
-            if entry.name.startswith("_internal") and not internal_ok:
-                continue
             _force_remove(entry)
         cutoff = time.time() - 3600.0
         for part in dest_dir.glob("NyaaTriggers.sh.*.part"):
@@ -1288,6 +1917,8 @@ def _cleanup_old_backups(dest_dir: Path) -> None:
             if entry.is_dir() and not entry.is_symlink() and _looks_like_update_staging(entry):
                 try:
                     owner = entry / _STAGING_OWNER
+                    if not owner.exists():
+                        owner = entry / _REPAIR_OWNER
                     if (owner.read_text(encoding="utf-8") == str(dest_dir)
                             and owner.stat().st_mtime < time.time() - 86400):
                         _force_remove(entry)

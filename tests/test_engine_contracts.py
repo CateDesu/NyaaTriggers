@@ -8,8 +8,8 @@ import unittest
 from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-from PyQt6.QtCore import QObject
-from PyQt6.QtWidgets import QApplication
+from PyQt6.QtCore import QObject, Qt
+from PyQt6.QtWidgets import QApplication, QListWidget, QListWidgetItem
 
 from nyaatriggers import app_common as ac
 from nyaatriggers.timeline_engine import TimelineEngine
@@ -20,6 +20,45 @@ from nyaatriggers.ui.timeline_tab import TimelineTabMixin
 from nyaatriggers.ws_client import WSClient
 
 APP = QApplication.instance() or QApplication([])
+
+class EngineControlsContracts(unittest.TestCase):
+    def test_cactbot_checklist_updates_without_reader_and_keeps_signal_state(self):
+        host = EnginesMixin()
+        host._cactbot_reader = None
+        host._engine_disabled = {"cactbot": {"one"}}
+        checklist = host._cactbot_trig_list = QListWidget()
+        first = QListWidgetItem("One", checklist)
+        second = QListWidgetItem("Two", checklist)
+        first.setData(Qt.ItemDataRole.UserRole, "one")
+        second.setData(Qt.ItemDataRole.UserRole, "two")
+        changes = []
+        checklist.itemChanged.connect(changes.append)
+        checklist.blockSignals(True)
+        host._apply_engine_disabled("cactbot")
+        self.assertTrue(checklist.signalsBlocked())
+        self.assertEqual(first.checkState(), Qt.CheckState.Unchecked)
+        self.assertEqual(second.checkState(), Qt.CheckState.Checked)
+
+        checklist.blockSignals(False)
+        host._engine_disabled["cactbot"] = {"two"}
+        host._apply_engine_disabled("cactbot")
+        self.assertFalse(checklist.signalsBlocked())
+        self.assertEqual(first.checkState(), Qt.CheckState.Checked)
+        self.assertEqual(second.checkState(), Qt.CheckState.Unchecked)
+        self.assertEqual(changes, [])
+
+    def test_disabling_triggernometry_releases_only_its_polling(self):
+        host = EnginesMixin()
+        host._triggernometry = None
+        host._umad_chain_enabled = True
+        host._ws = WSClient()
+        host._ws.set_engine_combatant_polling(True)
+        for requested in (False, True):
+            with self.subTest(requested=requested), patch.object(host, "_has_triggernometry_packs", return_value=False):
+                host._ws.set_combatant_polling(True)
+                host._set_triggernometry_enabled(requested)
+                self.assertFalse(host._ws._poll_enabled)
+                self.assertTrue(host._ws._engine_poll_enabled)
 
 
 class TimelineHost(EnginesMixin, TimelineTabMixin):
@@ -39,7 +78,8 @@ class TimelineHost(EnginesMixin, TimelineTabMixin):
     def _fetch_cactbot_timeline(self, tag, relative):
         self.fetches.append((tag, relative))
 
-    def _emit_guest_callout(self, text, severity):
+    def _emit_guest_callout(self, text, severity, *, timeline):
+        assert timeline
         self.calls.append((text, severity))
 
 

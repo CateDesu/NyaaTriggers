@@ -5,6 +5,7 @@ import struct
 import time
 from uuid import uuid4
 
+from nyaatriggers.combatant_responses import _zone_boundary
 from nyaatriggers.dps_meter import DEATH_DUPLICATE_SECONDS, _actor_int, _unpack_effect
 from nyaatriggers.status_metadata import is_permanent
 
@@ -46,6 +47,7 @@ class DeathRecap:
         # Late deaths still need the old history while the next pull is prepared.
         self.preparation = OrderedDict()
         self.zone = ""
+        self._last_raw_zone = None
         self.on_death = None
         self.reset_on_pull = False
 
@@ -54,6 +56,7 @@ class DeathRecap:
         self.preparation.clear()
         self.sources.clear()
         self.source_preparation.clear()
+        self._last_raw_zone = None
         self.reset_on_pull = False
 
     def end_pull(self):
@@ -185,7 +188,12 @@ class DeathRecap:
         now = self.clock() if now is None else now
         kind = fields[0]
         if kind == "01" and len(fields) > 3:
+            raw = "|".join(fields)
+            if raw == self._last_raw_zone:
+                return
             self.reset()
+            boundary = _zone_boundary(raw)
+            self._last_raw_zone = raw if boundary is not None and boundary[1] else None
             self.zone = fields[3]
         elif kind == "33" and len(fields) > 3 and fields[3].upper() == "4000000F":
             self.end_pull()
@@ -202,7 +210,7 @@ class DeathRecap:
             if kind != "42" and player_id(actor) is not None:
                 self._health(actor, now, fields, 4 if kind == "39" else 5,
                              9 if kind in ("37", "38", "43") else None,
-                             sequence=wire_int(fields[4], 16) if kind == "37" else None,
+                             sequence=wire_int(fields[4], 16) if kind == "37" and len(fields) > 4 else None,
                              observed=True)
         elif kind in ("21", "22") and len(fields) >= 24:
             self._health(player_id(fields[6]), now, fields, 24)
@@ -262,7 +270,10 @@ class DeathRecap:
                 return
             if not 0 < effect_id <= 65535 or (player_id(actor) is None and effect_id not in SOURCE_MITIGATION):
                 return
-            key = (effect_id, _actor_int(fields[5]))
+            source_id = wire_int(fields[5], 16) if fields[5] else 0
+            if source_id is None:
+                return
+            key = (effect_id, _actor_int(source_id))
             if kind == "26":
                 try:
                     duration = float(fields[4])

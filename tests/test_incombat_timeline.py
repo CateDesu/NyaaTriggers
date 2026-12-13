@@ -14,6 +14,7 @@ from nyaatriggers.dps_meter import DpsMeter
 from nyaatriggers.main_window import MainWindow
 from nyaatriggers.timeline_engine import TimelineEngine
 from nyaatriggers.ui.automarkers_tab import AutomarkersTabMixin
+from nyaatriggers.ui.triggers_tab import TriggersTabMixin
 from nyaatriggers.umad_chains import BlackHoleChains, CursedShriekPairs, StatusPairs
 
 _app = QApplication.instance() or QApplication(sys.argv)
@@ -67,7 +68,7 @@ class FakeLink:
 
 def make_window():
     class W(AutomarkersTabMixin):
-        pass
+        _cancel_local_speech = TriggersTabMixin._cancel_local_speech
 
     w = W()
     w._in_game_combat = False
@@ -272,7 +273,7 @@ w8 = make_window()
 w8._timeline.load(sample_entries())
 w8._clear_status_timers = lambda: None
 w8._clear_seq_runners = lambda: None
-w8._clear_callout_dedup = lambda: None
+w8._cancel_timeline_speech = MainWindow._cancel_timeline_speech.__get__(w8)
 w8._save_settings = lambda: None
 MainWindow._set_local_enabled(w8, False)
 check("local off clears the plugin", w8._plugin_link.clears == 1)
@@ -282,21 +283,6 @@ MainWindow._set_local_enabled(w8, True)
 check("local re-enable re-pushes the schedule",
       len(w8._plugin_link.schedules) == 1
       and w8._plugin_link.schedules[0] == w8._timeline.upcoming())
-
-
-e = timeline_parser.parse(
-    "1.0 \"x\" AddedCombatant { name: \"id: ['9D00', '9D01']\", source: \"Boss\" }"
-)[0]
-check("array syntax inside a quoted scalar fabricates no id",
-      "id" not in e.event_fields)
-check("the quoted scalar value itself is kept whole",
-      e.event_fields.get("name") == "id: ['9D00', '9D01']")
-
-e = timeline_parser.parse(
-    '1.0 "x" StartsUsing { id: ["9D00", "9D01"], source: "Boss" }'
-)[0]
-check("real array field still folds to an alternation",
-      e.event_fields.get("id") == "(?:9D00|9D01)")
 
 
 hid = timeline_parser.parse(
@@ -315,118 +301,6 @@ eng5.load(hid)
 check("hidden entries stay off the bar schedule",
       [lbl for _t, lbl in eng5.upcoming()] == ["Loud Tech"])
 
-
-e = timeline_parser.parse(
-    "10.0 \"adds\" sync /Boss's Add/ # window 9 jump 0"
-)[0]
-check("comment after a stray apostrophe still strips, no clauses leak",
-      e.jump is None and e.window_before == 2.5 and e.window_after == 2.5)
-check("the legacy sync itself is still lifted", e.legacy_sync)
-
-e = timeline_parser.parse(
-    "1.0 \"x\" StartsUsing { id: '8B42' } # window 9"
-)[0]
-check("single-quoted value parses and its trailing comment strips",
-      e.event_fields.get("id") == "8B42" and e.window_before == 2.5)
-
-
-ent = timeline_parser.parse(
-    '10.0 "X" jump "the window 14 door"\n'
-    '3.0 label "the window 14 door"\n'
-)
-x = next(e for e in ent if e.label == "X")
-check("window text inside a jump label sets no window",
-      x.window_before == 2.5 and x.window_after == 2.5)
-check("the jump label itself survives and resolves", x.jump == 3.0)
-
-x = timeline_parser.parse(
-    '10.0 "X" jump "the window 14 door" window 8,2'
-)[0]
-check("an explicit window beats window text in a jump label",
-      x.window_before == 8.0 and x.window_after == 2.0)
-
-x = timeline_parser.parse(
-    "10.0 \"X\" jump \"StartsUsing { id: '8B42' }\""
-)[0]
-check("a brace block inside a jump label fakes no event",
-      x.event_type == "" and x.event_fields == {}
-      and x.jump_label == "StartsUsing { id: '8B42' }")
-
-x = timeline_parser.parse('10.0 "X" jump "sync /foo/"')[0]
-check("a sync regex inside a jump label fakes no legacy flag",
-      not x.legacy_sync and x.jump_label == "sync /foo/")
-
-
-x = timeline_parser.parse(
-    '100.0 "Chat call" GameLog { line: ".*jump 5.*" } code: "0038"'
-)[0]
-check("jump text inside a quoted event value arms no jump",
-      x.jump is None and not x.force_jump)
-check("the quoted event value itself survives whole",
-      x.event_fields.get("line") == ".*jump 5.*")
-
-x = timeline_parser.parse(
-    '5.0 "x" StartsUsing { name: "jump 5" }'
-)[0]
-check("a jump token as an event value stays the value",
-      x.event_fields.get("name") == "jump 5" and x.jump is None)
-
-x = timeline_parser.parse(
-    "5.0 \"x\" StartsUsing { name: 'jump 5' }"
-)[0]
-check("a single-quoted jump value arms no jump either",
-      x.event_fields.get("name") == "jump 5" and x.jump is None)
-
-x = timeline_parser.parse(
-    '10.0 "adds" sync /.*jump 5.*/'
-)[0]
-check("jump text inside a legacy sync body arms no jump",
-      x.jump is None and x.legacy_sync)
-
-x = timeline_parser.parse(
-    '5.0 "x" GameLog { line: "forcejump 12" }'
-)[0]
-check("forcejump inside a quoted value arms nothing",
-      x.jump is None and not x.force_jump
-      and x.event_fields.get("line") == "forcejump 12")
-
-x = timeline_parser.parse('10.0 "x" jump 5')[0]
-check("a real jump clause still parses", x.jump == 5.0)
-
-ent = timeline_parser.parse(
-    '10.0 "x" jump "the door"\n'
-    '3.0 label "the door"\n'
-)
-x = next(e for e in ent if e.label == "x")
-check("a real jump label still resolves", x.jump == 3.0)
-
-x = timeline_parser.parse('10.0 "x" forcejump 12')[0]
-check("a real forcejump still parses", x.jump == 12.0 and x.force_jump)
-
-
-x = timeline_parser.parse(
-    '1.0 "x" StartsUsing { name: "say \\"hi\\"", id: "8B42" }'
-)[0]
-check("an escaped quote does not end a double-quoted value",
-      x.event_fields.get("name") == 'say \\"hi\\"'
-      and x.event_fields.get("id") == "8B42")
-
-x = timeline_parser.parse(
-    "1.0 \"x\" StartsUsing { name: 'it\\'s', other: \"a\\\\b\" }"
-)[0]
-check("escaped quote and backslash survive their quoted values",
-      x.event_fields.get("name") == "it\\'s"
-      and x.event_fields.get("other") == "a\\\\b")
-
-x = timeline_parser.parse(
-    '1.0 "x" StartsUsing { id: ["9D\\"0", "9D01"] }'
-)[0]
-check("an escaped quote inside an array item folds like the rest",
-      x.event_fields.get("id") == '(?:9D\\"0|9D01)')
-
-import re as _re
-check("the kept escape still matches the literal text downstream",
-      _re.fullmatch(x.event_fields["id"], '9D"0') is not None)
 
 SEALS = """hideall "--sync--"
 

@@ -42,7 +42,7 @@ _BASE        = bundle_root()
 _VOICES      = _BASE / "voices"
 _PIPER_MODEL = default_voice_dir() / "en_US-arctic-medium.onnx"
 
-_MODEL_DIR = (Path(sys.executable).parent / "voices"
+_MODEL_DIR = (Path(sys.executable).resolve().parent / "voices"
               if getattr(sys, 'frozen', False) else _VOICES)
 
 _piper_voice: object | None = None
@@ -54,6 +54,7 @@ _piper_build_lock = threading.Lock()
 _piper_epoch: int = 0
 _proc_lock   = threading.Lock()
 _current_proc: "subprocess.Popen | None" = None
+_current_validity: "SpeechToken | None" = None
 # Interrupted synthesis must not trigger fallback playback.
 _interrupted_proc: "subprocess.Popen | None" = None
 _winsound_slot = threading.BoundedSemaphore(1)
@@ -78,14 +79,14 @@ _jp_voice: str = ""
 _jp_auto: bool = True
 
 _READINGS: dict = {}
-# Match has_japanese so espeak never receives unsupported kanji.
+# Strip these kanji before system speech on Linux when Japanese routing is active.
 _KANJI = re.compile(r"[\u3005\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\U00020000-\U0002a6df\U0002a700-\U0002ceaf]")
 
 _jp_neural: bool = False
 _jp_neural_voice: str = "jf_alpha"
 _kokoro = None
 _kokoro_failed = False   # Retry after model or venv setup.
-# Retry failed imports only after model setup.
+# Model setup and voice environment changes clear the import failure.
 _kokoro_import_failed = False
 _kokoro_lock = threading.Lock()
 # Model loading must not block GUI setters.
@@ -269,7 +270,7 @@ def set_jp_neural(enabled: bool, voice: str = "jf_alpha") -> None:
 
 
 def kokoro_ready() -> bool:
-    """Cache dependency failures until model setup clears them."""
+    """Cache import failures until model setup or a voice environment change."""
     global _kokoro_import_failed
     if not (_KOKORO_MODEL.exists() and _KOKORO_VOICES.exists()):
         return False
@@ -427,17 +428,39 @@ def reading_for(text: str) -> "str | None":
 
 
 
+class SpeechToken:
+    """One accepted instruction stays cancelled even after re-enabling its trigger."""
+
+    def __init__(self):
+        self.cancelled = threading.Event()
+
+    def cancel(self):
+        global _interrupted_proc
+        with _proc_lock:
+            self.cancelled.set()
+            if _current_proc is not None and _current_validity is self:
+                _interrupted_proc = _current_proc
+                try:
+                    _current_proc.terminate()
+                except OSError:
+                    pass
+
+
 class _StampedItem(tuple):
     """Carry queue timing and generation while preserving tuple equality."""
 
-    def __new__(cls, item, gen):
+    def __new__(cls, item, gen, validity=None):
         self = super().__new__(cls, item)
         self.gen = gen
+        self.validity = validity
         self.queued_at = time.monotonic()
         return self
 
 
 def _callout_expired() -> bool:
+    validity = getattr(_speech_context, "validity", None)
+    if validity is not None and validity.cancelled.is_set():
+        return True
     deadline = getattr(_speech_context, "deadline", None)
     if deadline is None or time.monotonic() < deadline:
         return False
@@ -450,14 +473,14 @@ def _callout_expired() -> bool:
     return True
 
 
-def _enqueue(item) -> None:
+def _enqueue(item, validity=None) -> None:
     with _enqueue_lock:
         if _master_volume <= 0 or _speech_suspended:
             record("tts_queue", gen=_generation, depth=_queue.qsize(), kind=item[0],
                    result="muted" if _master_volume <= 0 else "suspended")
             return
         # Enqueue stamps invalidate even speech already dequeued for synthesis.
-        stamped = _StampedItem(item, _generation)
+        stamped = _StampedItem(item, _generation, validity)
         try:
             _queue.put_nowait(stamped)
             record("tts_queue", gen=_generation, depth=_queue.qsize(), kind=item[0], result="queued")
@@ -472,18 +495,20 @@ def _enqueue(item) -> None:
                 pass
 
 
-def speak(text: str, volume: float = 1.0, speed: float = 1.0, reading: "str | None" = None) -> None:
+def speak(text: str, volume: float = 1.0, speed: float = 1.0, reading: "str | None" = None,
+          *, validity: "SpeechToken | None" = None) -> None:
     """Queue speech. Supply kana through reading for backends that need it."""
     _ensure_worker()
-    _enqueue(("tts", text, volume, speed, reading))
+    _enqueue(("tts", text, volume, speed, reading), validity)
     depth = _queue.qsize()
     if depth >= 4:
         log_drop("tts-backlog", f"TTS queue {depth} deep; callouts speaking late: {text[:60]!r}")
 
 
-def play_sound(path: str, volume: float = 1.0) -> None:
+def play_sound(path: str, volume: float = 1.0,
+               *, validity: "SpeechToken | None" = None) -> None:
     _ensure_worker()
-    _enqueue(("wav", path, volume))
+    _enqueue(("wav", path, volume), validity)
 
 
 def play_notification(path: str, volume: float = 1.0) -> None:
@@ -515,7 +540,7 @@ def play_notification(path: str, volume: float = 1.0) -> None:
 
 
 def interrupt(*, wait: bool = False) -> None:
-    """Synchronous winsound playback cannot be interrupted."""
+    """Interrupt queued speech and active speech processes."""
     global _generation
     # Acquire the enqueue lock before the process lock to avoid a lock cycle.
     with _enqueue_lock:
@@ -746,6 +771,7 @@ def _worker_loop() -> None:
         gen = getattr(item, "gen", None)
         started = time.monotonic()
         _speech_context.deadline = getattr(item, "queued_at", started) + _MAX_CALLOUT_AGE_S
+        _speech_context.validity = getattr(item, "validity", None)
         _speech_context.gen = gen
         _speech_context.expired = False
         try:
@@ -767,11 +793,12 @@ def _worker_loop() -> None:
             log_drop("tts-error", f"{type(exc).__name__} in the TTS worker: {exc}")
         finally:
             _speech_context.deadline = None
+            _speech_context.validity = None
 
 
 def _system_speak(text: str, volume: float = 1.0, speed: float = 1.0,
                   reading: "str | None" = None, gen: "int | None" = None) -> bool:
-    """Japanese must never fall back to an English Piper model."""
+    """Treat automatically routed Japanese speech as handled even if system speech fails."""
     if not text:
         return True
     system = platform.system()
@@ -838,7 +865,7 @@ def _system_speak(text: str, volume: float = 1.0, speed: float = 1.0,
 def _run_speak_proc(cmd: list[str], text: str, stdin_text: bool, no_window: bool = False,
                     gen: "int | None" = None) -> bool:
     """Track the child for interruption and reject stale generations before spawning."""
-    global _current_proc, _interrupted_proc
+    global _current_proc, _current_validity, _interrupted_proc
     record("tts_backend", gen=gen, backend="system", result="attempt")
     started = time.monotonic()
     kwargs: dict = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL,
@@ -869,6 +896,7 @@ def _run_speak_proc(cmd: list[str], text: str, stdin_text: bool, no_window: bool
                       f"[tts] system voice spawn failed for {cmd[0]!r}: {exc!r}")
             return False
         _current_proc = proc
+        _current_validity = getattr(_speech_context, "validity", None)
     timed_out = False
     kill_failed = False
     try:
@@ -912,6 +940,7 @@ def _run_speak_proc(cmd: list[str], text: str, stdin_text: bool, no_window: bool
                     _interrupted_proc = None
                 if proc.returncode is not None:
                     _current_proc = None
+                    _current_validity = None
             for pipe in (proc.stdin, proc.stderr):
                 if pipe is not None:
                     pipe.close()
@@ -1023,7 +1052,7 @@ def _scale_pcm(frames: bytes, sampwidth: int, volume: float) -> "bytes | None":
 
 
 def _apply_volume(wav_path: str, volume: float) -> bool:
-    """Return False for unsupported or damaged WAV data so callers retain native volume."""
+    """Scale 8-bit or 16-bit PCM in place. Return False for WAV parsing errors or unsupported widths."""
     try:
         with wave.open(wav_path, 'rb') as r:
             params = r.getparams()
@@ -1091,8 +1120,82 @@ def _wav_seconds(source) -> float:
         return _riff_wav_seconds(source)
 
 
+def _windows_wav_player_cmd() -> list[str]:
+    if getattr(sys, "frozen", False):
+        return [sys.executable, "--play-wav"]
+    return [sys.executable, "-c",
+            "import sys, winsound; p = sys.stdin.buffer.read().decode('utf-8'); "
+            "p and winsound.PlaySound(p, winsound.SND_FILENAME | winsound.SND_NODEFAULT)"]
+
+
+def _play_winsound_proc(wav_path: str, gen: "int | None" = None) -> None:
+    global _current_proc, _current_validity, _interrupted_proc
+    validity = getattr(_speech_context, "validity", None)
+    play_timeout = max(60.0, _wav_seconds(wav_path) * 1.5 + 5)
+    kwargs = {}
+    creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    if creation_flags:
+        kwargs["creationflags"] = creation_flags
+    with _proc_lock:
+        if (gen is not None and gen != _generation) or _callout_expired():
+            return
+        if _current_proc is not None and _current_proc.poll() is None:
+            log_drop("tts-playback", "previous speech process has not exited; callout dropped")
+            return
+        try:
+            proc = subprocess.Popen(_windows_wav_player_cmd(), stdin=subprocess.PIPE,
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                    env=proc_env.child_env(), **kwargs)
+        except OSError as exc:
+            log_drop("tts-playback", f"could not start winsound player: {exc!r}")
+            return
+        _current_proc = proc
+        _current_validity = validity
+
+    result = "finished"
+    try:
+        proc.communicate(input=wav_path.encode("utf-8"), timeout=play_timeout)
+        if proc.returncode:
+            result = "failed"
+    except subprocess.TimeoutExpired:
+        result = "timed_out"
+    except OSError:
+        result = "failed"
+    finally:
+        try:
+            if proc.poll() is None:
+                proc.kill()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=5)
+        except (subprocess.TimeoutExpired, OSError):
+            pass
+        finally:
+            with _proc_lock:
+                was_interrupted = _interrupted_proc is proc
+                if was_interrupted:
+                    _interrupted_proc = None
+                if _current_proc is proc and proc.returncode is not None:
+                    _current_proc = None
+                    _current_validity = None
+            if proc.stdin is not None:
+                try:
+                    proc.stdin.close()
+                except OSError:
+                    pass
+    record("tts_backend", gen=gen, backend="winsound",
+           result="interrupted" if was_interrupted else result)
+    if result == "timed_out" and not was_interrupted:
+        log_drop("tts-playback", f"winsound playback timed out after {play_timeout:.1f}s")
+
+
 def _play_winsound(source, flags: int, gen: "int | None" = None) -> None:
     """Bound driver stalls and propagate completed playback errors."""
+    validity = getattr(_speech_context, "validity", None)
+    if validity is not None and isinstance(source, str):
+        _play_winsound_proc(source, gen)
+        return
     import winsound
     if _callout_expired():
         return
@@ -1110,7 +1213,8 @@ def _play_winsound(source, flags: int, gen: "int | None" = None) -> None:
             # Recheck the generation when playback starts, then release the lock for interrupt.
             with _proc_lock:
                 if (gen is not None and gen != _generation) \
-                        or (deadline is not None and time.monotonic() >= deadline):
+                        or (deadline is not None and time.monotonic() >= deadline) \
+                        or (validity is not None and validity.cancelled.is_set()):
                     box["stale"] = True
                     return
             winsound.PlaySound(source, flags)
@@ -1150,9 +1254,12 @@ def _aplay_commands(wav_path: str):
 
 def _play_wav(wav_path: str, gen: "int | None" = None) -> None:
     """Check the interrupt generation under the process lock before spawning."""
-    global _current_proc, _interrupted_proc
+    global _current_proc, _current_validity, _interrupted_proc
     system = platform.system()
     if system == "Windows":
+        if getattr(_speech_context, "validity", None) is not None:
+            _play_winsound_proc(wav_path, gen)
+            return
         import winsound
         _play_winsound(wav_path, winsound.SND_FILENAME | winsound.SND_NODEFAULT, gen)
         return
@@ -1178,6 +1285,7 @@ def _play_wav(wav_path: str, gen: "int | None" = None) -> None:
                 _aplay_missing()
                 return
             _current_proc = proc
+            _current_validity = getattr(_speech_context, "validity", None)
         err = b""
         timed_out = False
         started = time.monotonic()
@@ -1202,6 +1310,7 @@ def _play_wav(wav_path: str, gen: "int | None" = None) -> None:
                         _interrupted_proc = None
                     if proc.returncode is not None:
                         _current_proc = None
+                        _current_validity = None
                 if proc.stderr is not None:
                     proc.stderr.close()
         # Intentional interruption must not replay speech through the fallback.
@@ -1238,7 +1347,7 @@ _MAX_SOUND_BYTES = 32 << 20
 
 
 def _copy_sound_to_tmp(path: str) -> "str | None":
-    """Bound copies of growing files. Log failures and return None."""
+    """Bound the copy and return None for rejected files or copy errors. Setup errors can propagate."""
     if not os.path.isfile(path):
         log_drop("tts-sound", f"not a regular file; not played: {path!r}")
         return None
@@ -1449,7 +1558,7 @@ def _pipeline(text: str, volume: float = 1.0, speed: float = 1.0,
         return
     if _callout_expired():
         return
-    # Japanese text must never fall back to English Piper.
+    # Automatic Japanese routing keeps Japanese text out of Piper.
     if (_engine == "system" or (_jp_auto and has_japanese(text))) \
             and _system_speak(text, volume, speed, reading, gen):
         return

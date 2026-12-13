@@ -56,7 +56,7 @@ def slow_history():
                 bridge.start()
                 ws._on_message(json.dumps({"type": "ChangeZone", "zoneID": 0x553, "zoneName": "Raid"}))
                 ws._on_message(json.dumps({"type": "ChangePrimaryPlayer", "charID": 0x10000001, "charName": "Player"}))
-                ws._on_message(json.dumps({"type": "LogLine", "rawLine": anchor}))
+                ws._on_message(anchor)
                 for _ in range(1200):
                     if recovery._live:
                         break
@@ -161,7 +161,7 @@ def midpull_startup():
             try:
                 bridge.start()
                 ws._on_message(json.dumps({"type": "ChangeZone", "zoneID": 0x553, "zoneName": "Raid"}))
-                ws._on_message(json.dumps({"type": "ChangePrimaryPlayer", "charID": 0x10000001, "charName": "Player"}))
+                ws._on_message(json.dumps({"type": "ChangePrimaryPlayer", "charId": "268435457", "charName": "Player"}))
                 ws._on_message(json.dumps({"type": "InCombat", "inACTCombat": True, "inGameCombat": True}))
                 ws._on_message(json.dumps({"type": "LogLine", "rawLine": anchor}))
                 for _ in range(1200):
@@ -170,10 +170,11 @@ def midpull_startup():
                     QTest.qWait(25)
                 assert recovery._live, "Mid-pull startup did not catch up"
                 assert progress[-1]["status"] == "complete", progress
+                assert not any("actWsPlayerChange" in line for line in diagnostics), diagnostics
                 assert not displays and not speech, (displays, speech)
                 current = historical.replace((stamp + timedelta(seconds=1)).isoformat(),
                                              datetime.now(timezone.utc).isoformat())
-                ws._on_message(json.dumps({"type": "LogLine", "rawLine": current}))
+                ws._on_message(json.dumps({"type": "broadcast", "msgtype": "LogLine", "msg": current}))
                 for _ in range(200):
                     if speech:
                         break
@@ -188,7 +189,58 @@ def midpull_startup():
     print("PASS mid-pull startup skips historical speech and resumes the next live callout")
 
 
+def live_raw_world_state():
+    app = QApplication.instance() or QApplication([])
+    bridge, ws = TriggeventBridge(), WSClient()
+    recovery = TriggeventRecovery(bridge, ws, lambda: None)
+    events, logs, captured = [], [], []
+    ws.log_line.connect(logs.append)
+    ws.raw_message.connect(captured.append)
+
+    def observe(message, *, gen):
+        if message.get("event") == "engine_event":
+            events.append(message)
+        return message
+
+    with patch.dict(os.environ, {"NYAA_AUTOMARK": "0"}), \
+            patch("nyaatriggers.triggevent_bridge.record_engine", side_effect=observe):
+        try:
+            bridge.start()
+            ws._on_message(json.dumps({"type": "ChangeZone", "zoneID": 0x554, "zoneName": "Previous"}))
+            ws._on_message(json.dumps({"type": "ChangePrimaryPlayer", "charID": 0x10000001, "charName": "Old"}))
+            ws._on_message(f"00|{datetime.now(timezone.utc).isoformat()}|0038|Old|Anchor|0")
+            for _ in range(1200):
+                if recovery._live:
+                    break
+                QTest.qWait(25)
+            assert recovery._live, "Recovery did not acknowledge the live handoff"
+
+            stamp = datetime.now(timezone.utc).isoformat()
+            zone = f"01|{stamp}|553|Raid|0"
+            player = f"02|{stamp}|10000002|Player|0"
+            cast = (f"20|{stamp}|40000001|Boss|C622|Light of Judgment|10000002|Player|"
+                    "5|100|100|0|0|0")
+            packets = [json.dumps({"type": "broadcast", "msgtype": "LogLine", "msg": zone}),
+                       zone, json.dumps({"type": "LogLine", "raw_line": player}),
+                       json.dumps({"type": "logline", "line": player.split("|")}),
+                       json.dumps({"type": "LogLine", "rawLine": cast})]
+            for packet in packets:
+                ws._on_message(packet)
+            for _ in range(200):
+                if any(event["event_kind"] == "cast" for event in events):
+                    break
+                QTest.qWait(25)
+            assert [event["zone_id"] for event in events if event["event_kind"] == "zone"] == [0x553], events
+            assert [event["on_player"] for event in events if event["event_kind"] == "cast"] == [True], events
+            assert logs[-5:] == [zone, zone, player, player, cast], logs
+            assert captured[-5:] == packets, captured
+        finally:
+            bridge.stop(wait=True)
+    print("PASS raw zones and players update live Triggevent in feed order without changing capture")
+
+
 if __name__ == "__main__":
     slow_history()
     queue_pressure()
     midpull_startup()
+    live_raw_world_state()

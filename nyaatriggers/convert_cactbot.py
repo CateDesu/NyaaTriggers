@@ -100,6 +100,9 @@ RESPONSES = {
     'stunOrInterruptIfPossible': 'Stun or Interrupt',
 }
 
+# Cactbot responses that check data.me === matches.target internally.
+_SELF_STATUS_RESPONSES = {'meteorOnYou', 'preyOn'}
+
 # English text for Outputs keys and output.KEY lookups.
 OUTPUTS = {**RESPONSES, **{
     'sharedTankbuster': 'Shared Tank Buster',
@@ -536,7 +539,7 @@ def convert_file(ts_path: Path, fight_tag: str) -> list[dict]:
             continue
         seen |= keys
 
-        results.append({
+        row = {
             'id':            str(uuid.uuid5(_ID_NS, '\n'.join(dedup))),
             'name':          trig_name,
             'fight':         fight_tag,
@@ -546,7 +549,13 @@ def convert_file(ts_path: Path, fight_tag: str) -> list[dict]:
             'tts_text':      callout,
             'cooldown_s':    5.0,
             'enabled':       bool(fight_tag),
-        })
+        }
+        if log_type in ('26', '30'):
+            resp = re.search(r'\bresponse\s*:\s*Responses\.(\w+)\(', block)
+            row['status_scope'] = (
+                'self' if (resp and resp.group(1) in _SELF_STATUS_RESPONSES) else 'any'
+            )
+        results.append(row)
 
     if skipped:
         print(f'  {ts_path.name}: skipped {skipped} timed/conditional trigger(s)',

@@ -182,7 +182,7 @@ def from_triggevent(definition):
     if start["event"] not in _LOG_TYPES:
         raise ValueError(_("This Triggevent event has different matching behavior in the destination"))
     if (len(steps) != 1 or steps[0]["kind"] != "callout"
-            or steps[0]["condition"] != "always" or steps[0].get("otherwise", "")):
+            or steps[0]["condition"] != "always"):
         raise ValueError(_("Only one unconditional Triggevent callout can be converted"))
     kind = _LOG_TYPES[start["event"]]
     if start["target"] == "me" and kind not in _STATUS_TYPES:
@@ -276,7 +276,8 @@ def _network_matcher(pattern):
         name = group[2] or group[3]
         if group[1].startswith("P") or re.fullmatch(r"\w+", name) is None or name in ("source", "target"):
             raise ValueError(_("The event ID pattern cannot be converted"))
-    if not ignore_case and expression != expression.upper():
+    bare_expression = re.sub(r"\(\?(?:<\w+>|'\w+')", "(", expression)
+    if not ignore_case and bare_expression != bare_expression.upper():
         raise ValueError(_("Case-sensitive lowercase event IDs cannot be converted"))
     literal = expression[3:-1] if expression.startswith("(?:") and expression.endswith(")") else expression
     try:
@@ -298,6 +299,18 @@ def _network_matcher(pattern):
     return "|".join(kinds), ids, captures
 
 
+def _empty_disabled_condition(element):
+    if ((element.text or "").strip()
+            or any(child.tag is not ET.Comment or (child.tail or "").strip() for child in element)):
+        return False
+    if element.tag == "Conditions":
+        return not element.attrib
+    return (element.tag == "Condition"
+            and element.get("Enabled", "").strip(" \t\r\n") in ("false", "0")
+            and element.get("Grouping") in (None, "And", "Or", "Xor", "Not")
+            and element.attrib.keys() <= {"Enabled", "Grouping"})
+
+
 def from_triggernometry(root, trigger_id, *, fight="", text_overrides=None):
     root = getattr(root, "root", root)
     ident, separator, action_index = trigger_id.partition("#")
@@ -315,14 +328,15 @@ def from_triggernometry(root, trigger_id, *, fight="", text_overrides=None):
                 {"PrevActions": "Keep", "PrevActionsRefire": "Allow", "Scheduling": "FromFire", "IsReadme": "False"})
     if trigger.get("Source", "Log") != "FFXIVNetwork":
         raise ValueError(_("Only network log Triggernometry callouts can be converted"))
-    if len(trigger.findall("Actions")) != 1 or any(child.tag != "Actions" for child in trigger):
+    if (len(trigger.findall("Actions")) != 1
+            or any(child.tag != "Actions" and not _empty_disabled_condition(child) for child in trigger)):
         raise ValueError(_("Triggernometry conditions and other actions cannot be converted"))
     actions = trigger.findall("Actions/Action")
     if (len(actions) != 1 or len(trigger.find("Actions")) != 1
             or actions[0].get("ActionType") != "UseTTS"):
         raise ValueError(_("Only a single Triggernometry speech action can be converted"))
     action = actions[0]
-    if len(action):
+    if any(not _empty_disabled_condition(child) for child in action):
         raise ValueError(_("Conditional Triggernometry speech cannot be converted"))
     _attributes(action, {"OrderNumber", "ActionType", "Enabled", "UseTTSTextExpression",
                          "ExecutionDelayExpression", "Description", "DescriptionOverride", "Asynchronous"},
@@ -346,7 +360,7 @@ def from_triggernometry(root, trigger_id, *, fight="", text_overrides=None):
         if token not in captures:
             raise ValueError(_("Triggernometry variables and expressions cannot be converted"))
     text = re.sub(r"\$\{(source|target)\}", r"{\1}", text)
-    if "${" in text:
+    if "${" in text or "¤{" in text or "⏎" in text or re.search(r"\$\d+", text):
         raise ValueError(_("Triggernometry variables and expressions cannot be converted"))
     _plain_tokens(text)
     enabled = _truth(trigger, "Enabled", False) and _truth(action, "Enabled")
@@ -359,8 +373,8 @@ def from_triggernometry(root, trigger_id, *, fight="", text_overrides=None):
                 if _truth(node, flag, False):
                     raise ValueError(_("Triggernometry folder restrictions cannot be converted"))
             if _truth(node, "FFXIVZoneFilterEnabled", False):
-                match = re.fullmatch(r"\^(\d+)\$", node.get("FfxivZoneFilterRegularExpression", ""))
-                if match is None or not int(match[1]) or zone_id and zone_id != int(match[1]):
+                match = re.fullmatch(r"\^([1-9][0-9]*)\$", node.get("FfxivZoneFilterRegularExpression", ""))
+                if match is None or zone_id and zone_id != int(match[1]):
                     raise ValueError(_("Conversion requires one numeric Triggernometry zone"))
                 zone_id = int(match[1])
         node = parents.get(node)
@@ -377,7 +391,8 @@ def to_triggernometry(portable):
         raise ValueError(_("Player-only status restrictions cannot be converted to a static Triggernometry pattern"))
     if portable.delay_s:
         raise ValueError(_("Triggernometry delayed actions have different fight reset behavior"))
-    if "${" in portable.tts_text:
+    if ("${" in portable.tts_text or "¤{" in portable.tts_text
+            or "⏎" in portable.tts_text or re.search(r"\$\d+", portable.tts_text)):
         raise ValueError(_("Literal Triggernometry expression syntax cannot be converted safely"))
     zone_id = _zone_id(portable)
     root = ET.Element("TriggernometryExport", Version="1")

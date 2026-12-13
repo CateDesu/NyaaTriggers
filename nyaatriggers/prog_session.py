@@ -311,10 +311,16 @@ class ProgSessions:
     def elapsed(self, session):
         return max(0, self.clock() - self.started_at) if session is self.current else session["elapsed"]
 
+    def _expire_empty_pull(self):
+        if (self._empty_pull is not None and self._recap_until is not None
+                and self.clock() > self._recap_until):
+            self._empty_pull = None
+
     def save(self, session):
         token = self._saving[session["id"]] = object()
         record = session
         if session is self.current:
+            self._expire_empty_pull()
             session["elapsed"] = self.elapsed(session)
             self._checkpoint_at = self.clock()
             if self._empty_pull is not None:
@@ -380,10 +386,6 @@ class ProgSessions:
             raise ValueError("End the session before deleting it")
         ident = record_id(session["id"])
         self.poll_saves(wait=True)
-        try:
-            shutil.rmtree(self.recaps.directory / ident)
-        except FileNotFoundError:
-            pass
         (Path(self.directory) / (ident + ".json")).unlink(missing_ok=True)
         self.sessions = [record for record in self.sessions if record is not session]
         self.invalidate_phase_progress(session["zone_id"])
@@ -397,6 +399,13 @@ class ProgSessions:
                 self.recaps.errors.pop(recap_id, None)
                 self.recaps._saving.pop(recap_id, None)
         self.errors = [error for error in self.errors if not error.startswith(ident + "/")]
+        try:
+            shutil.rmtree(self.recaps.directory / ident)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            return str(exc) or type(exc).__name__
+        return None
 
     def can_delete_pull(self, session, pull):
         if not any(record is session for record in self.sessions) or not isinstance(pull, dict):
@@ -424,6 +433,7 @@ class ProgSessions:
         remaining = [record for record in session["pulls"] if record is not pull]
         record = deepcopy({**session, "pulls": remaining})
         if session is self.current:
+            self._expire_empty_pull()
             record["elapsed"] = self.elapsed(session)
             if self._empty_pull is not None and self._empty_pull is not pull:
                 record["pulls"].append(deepcopy(self._empty_pull))
@@ -615,13 +625,13 @@ class ProgSessions:
         self.current["elapsed"] = self.elapsed(self.current)
         self.current["state"] = "ended"
         self.current["ended"] = self.wall()
+        self._recap_pull = None
+        self._empty_pull = None
         self.save(self.current)
         self.current = None
         self.started_at = None
         self.pending = None
         self.ready = False
-        self._recap_pull = None
-        self._empty_pull = None
         self.attempt = None
         self.last_attempt = None
         self._awaiting_snapshot = None

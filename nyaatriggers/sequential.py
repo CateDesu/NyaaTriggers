@@ -81,7 +81,7 @@ class SequentialRunner(QObject):
             rx = compile_user_regex(ability_regex, re.IGNORECASE)
             if rx is None or not _safe_search(rx, text):
                 return False
-        # A step with neither id nor regex advances on any line of its log_type.
+        # Unfiltered steps accept matching line types after the repeated action check.
 
         if action_key is not None:
             self._seen_abilities.add(action_key)

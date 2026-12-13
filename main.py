@@ -2,6 +2,14 @@
 import os
 import sys
 
+if "--play-wav" in sys.argv:
+    import winsound
+
+    wav_path = sys.stdin.buffer.read().decode("utf-8")
+    if wav_path:
+        winsound.PlaySound(wav_path, winsound.SND_FILENAME | winsound.SND_NODEFAULT)
+    sys.exit(0)
+
 # Default to XWayland for cactbot WebEngine before importing Qt.
 if sys.platform == "linux":
     os.environ.setdefault("QT_QPA_PLATFORM", "xcb")
@@ -65,7 +73,7 @@ def _maybe_finish_windows_update() -> bool:
             return argv[i + 1] if 0 <= i < len(argv) - 1 else None
 
         dest, staging = _opt("--dest"), _opt("--staging")
-        exe_name = _opt("--exe-name") or Path(sys.executable).name
+        exe_name = _opt("--exe-name") or Path(sys.executable).resolve().name
         try:
             pid = int(_opt("--pid") or 0)
         except ValueError:
@@ -86,6 +94,26 @@ def _maybe_finish_windows_update() -> bool:
     return True
 
 
+if "--repair-update" in sys.argv:
+    from nyaatriggers import updater
+
+    def _positive_arg(flag: str) -> int | None:
+        try:
+            value = int(sys.argv[sys.argv.index(flag) + 1])
+        except (ValueError, IndexError):
+            return None
+        return value if value > 0 else None
+
+    try:
+        dest_arg = sys.argv[sys.argv.index("--dest") + 1]
+        repaired = updater.repair_windows_update(
+            Path(dest_arg).resolve(), caller_pid=_positive_arg("--caller-pid"),
+            caller_created=_positive_arg("--caller-created"))
+    except (ValueError, IndexError, OSError):
+        repaired = False
+    sys.exit(0 if repaired else 1)
+
+
 # Run before Qt imports so a broken staged Qt build can still roll back.
 if "--apply-update" in sys.argv:
     _maybe_finish_windows_update()
@@ -99,7 +127,7 @@ from nyaatriggers.http_fetch import configure_ssl_trust
 configure_ssl_trust()
 
 try:
-    from PyQt6.QtCore import QStandardPaths, QThread, pyqtSignal
+    from PyQt6.QtCore import QThread, pyqtSignal
     from PyQt6.QtWidgets import (
         QApplication, QDialog, QLabel, QMessageBox, QProgressBar, QPushButton, QVBoxLayout,
     )
@@ -264,7 +292,7 @@ class _SetupWorker(QThread):
             self._fill_to(100, _("Setup complete."))
             self.done.emit(True, "")
         except subprocess.CalledProcessError as e:
-            # The exception alone contains only the exit status.
+            # Include the installer's captured output in the error.
             detail = ((e.stderr or "") + (e.stdout or "")).strip()
             self.done.emit(False, str(e) + (f"\n{detail[:500]}" if detail else ""))
         except Exception as e:
@@ -361,12 +389,8 @@ def main() -> None:
     app = QApplication(sys.argv)
     app.setApplicationName("NyaaTriggers")
     from nyaatriggers.instance_lock import InstanceLock
-    cache = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.GenericCacheLocation)
-    instance = None
     try:
-        if not cache:
-            raise OSError("The user cache folder is unavailable")
-        instance = InstanceLock(data_root(), cache)
+        instance = InstanceLock(data_root())
         if not instance.acquire():
             _set_setup_locale()
             QMessageBox.information(None, _("NyaaTriggers is already running"), _(

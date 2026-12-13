@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING
 
 from PyQt6.QtCore import QObject, QTimer, pyqtSignal
 
+from nyaatriggers.game_locale import game_text
 from nyaatriggers.trigger_engine import compile_user_regex, _safe_fullmatch
 from nyaatriggers.drop_log import log_drop
 
@@ -13,14 +14,16 @@ if TYPE_CHECKING:
     from nyaatriggers.timeline_parser import TimelineEntry
 
 _SYNC_TYPES: dict[str, tuple[tuple[str, ...], dict[str, int]]] = {
-    "Ability":          (("21", "22"), {"id": 4, "source": 3}),
-    "StartsUsing":      (("20",),      {"id": 4, "source": 3}),
-    "ActorControl":     (("33",),      {"command": 3}),
+    "Ability":          (("21", "22"), {"sourceId": 2, "source": 3, "id": 4, "ability": 5, "targetId": 6, "target": 7}),
+    "StartsUsing":      (("20",),      {"sourceId": 2, "source": 3, "id": 4, "ability": 5, "targetId": 6, "target": 7}),
+    "ActorControl":     (("33",),      {"instance": 2, "command": 3, "data0": 4, "data1": 5, "data2": 6, "data3": 7}),
     "GainsEffect":      (("26",),      {"effectId": 2, "effect": 3, "source": 6, "target": 8}),
     "LosesEffect":      (("30",),      {"effectId": 2, "effect": 3, "source": 6, "target": 8}),
     "InCombat":         (("260",),     {"inACTCombat": 2, "inGameCombat": 3}),
-    "AddedCombatant":   (("03",),      {"id": 2, "name": 3}),
-    "RemovedCombatant": (("04",),      {"id": 2, "name": 3}),
+    "AddedCombatant":   (("03",),      {"id": 2, "name": 3, "job": 4, "level": 5, "ownerId": 6, "worldId": 7,
+                                        "world": 8, "npcNameId": 9, "npcBaseId": 10}),
+    "RemovedCombatant": (("04",),      {"id": 2, "name": 3, "job": 4, "level": 5, "ownerId": 6, "worldId": 7,
+                                        "world": 8, "npcNameId": 9, "npcBaseId": 10}),
     "GameLog":          (("00",),      {"code": 2, "name": 3, "line": 4}),
     "NameToggle":       (("34",),      {"id": 2, "name": 3, "toggle": 6}),
     "SystemLogMessage": (("41",),      {"id": 3, "param1": 5}),
@@ -29,6 +32,7 @@ _SYNC_TYPES: dict[str, tuple[tuple[str, ...], dict[str, int]]] = {
     "BattleTalk2":      (("267",),     {"instanceContentTextId": 5, "npcNameId": 4}),
 }
 SYNC_LOG_TYPES = frozenset(lt for types, _fields in _SYNC_TYPES.values() for lt in types)
+SYNC_MAX_FIELD_COUNT = max(idx for _types, idx_map in _SYNC_TYPES.values() for idx in idx_map.values()) + 1
 
 
 def _check_sync_type_collisions() -> None:
@@ -62,6 +66,7 @@ def _field_matches(pattern: str, value: str) -> bool:
 _fallback_logged: set[str] = set()
 
 _WIPE_COMMAND = "4000000F"
+_DUPLICATE_SYNC_WINDOW_S = 0.5
 
 
 class TimelineEngine(QObject):
@@ -75,6 +80,7 @@ class TimelineEngine(QObject):
         self._t0: float = 0.0
         self._fired: set[int] = set()
         self._jumped: set[int] = set()
+        self._recent_jumps: dict[int, float] = {}
         self._replay_now = None
 
         self._timer = QTimer(self)
@@ -84,11 +90,24 @@ class TimelineEngine(QObject):
 
     def load(self, entries: list["TimelineEntry"], *, preserve_time: bool = False) -> None:
         if preserve_time and self._active:
-            now = self.current_time()
+            now = self._now()
             spoken = [self._entries[i] for i in self._fired]
             self._fired = {i for i, entry in enumerate(entries)
-                           if entry.time <= now or entry in spoken}
-            self._jumped = {i for i, entry in enumerate(entries) if entry.time <= now}
+                           if self._t0 + entry.time <= now or entry in spoken}
+            old_jumps = [(entry, i in self._jumped) for i, entry in enumerate(self._entries)
+                         if entry.force_jump]
+            self._jumped = set()
+            for i, entry in enumerate(entries):
+                if entry.force_jump:
+                    # Keep a matching jump armed if the reload beats the next tick.
+                    jumped = next((done for old, done in old_jumps if old == entry),
+                                  self._t0 + entry.time <= now)
+                    if jumped:
+                        self._jumped.add(i)
+            recent = [(self._entries[i], at) for i, at in self._recent_jumps.items()
+                      if 0.0 <= now - at < _DUPLICATE_SYNC_WINDOW_S]
+            self._recent_jumps = {i: at for i, entry in enumerate(entries)
+                                  for old, at in recent if old == entry}
         else:
             self.reset()
         self._entries = entries
@@ -120,6 +139,7 @@ class TimelineEngine(QObject):
         self._t0 = self._now()
         self._fired.clear()
         self._jumped.clear()
+        self._recent_jumps.clear()
         self._active = True
         self._timer.start()
 
@@ -128,6 +148,7 @@ class TimelineEngine(QObject):
         self._timer.stop()
         self._fired.clear()
         self._jumped.clear()
+        self._recent_jumps.clear()
 
     def resume(self, events: list[tuple[float, list[str]]]) -> None:
         """Replay timing without speaking missed cues."""
@@ -170,7 +191,7 @@ class TimelineEngine(QObject):
         return _time.monotonic() if self._replay_now is None else self._replay_now
 
     def feed_status_changed(self, connected: bool, _msg: str = "") -> None:
-        """Reset on feed loss. Combat exit may be an intermission and must not reset the clock."""
+        """Reset on feed loss. The caller handles timeline-specific combat exits."""
         if not connected:
             self.reset()
 
@@ -232,20 +253,31 @@ class TimelineEngine(QObject):
             return False
         for key, pattern in entry.event_fields.items():
             idx = idx_map.get(key)
-            if idx is None:
+            if idx is None or len(fields) <= idx:
                 return False
-            if len(fields) <= idx or not _field_matches(pattern, fields[idx]):
-                return False
+            value = fields[idx]
+            if _field_matches(pattern, value):
+                continue
+            # The shared catalog mixes game text sheets. Use the verified Kefka alias for NPC casts.
+            if (key == "source" and entry.event_type in ("StartsUsing", "Ability")
+                    and fields[2].startswith("4") and pattern.casefold() == "kefka"
+                    and value == game_text("Kefka", locale="ja")):
+                continue
+            return False
         return True
 
 
     def _check_syncs(self, fields: list[str]) -> None:
         # Keep fired syncs armed for late lines. Prefer the nearest match in overlapping windows.
+        now = self._now()
         t = self.current_time()
         best_i = best_entry = None
         best_dist = None
         for i, entry in enumerate(self._entries):
             if not entry.event_type:
+                continue
+            recent_at = self._recent_jumps.get(i)
+            if recent_at is not None and 0.0 <= now - recent_at < _DUPLICATE_SYNC_WINDOW_S:
                 continue
             lo = entry.time - entry.window_before
             hi = entry.time + entry.window_after
@@ -265,22 +297,23 @@ class TimelineEngine(QObject):
         if best_entry.jump is not None and best_entry.jump == 0:
             self.reset()
             return
-        self._snap(target, keep_fired=best_i)
+        backward = target < best_entry.time
+        if backward:
+            self._recent_jumps[best_i] = now
+        self._snap(target, keep_fired=None if backward else best_i,
+                   skip_at_target=best_entry.jump is not None)
 
-    def _snap(self, target: float, keep_fired: "int | None" = None) -> None:
-        """Skip cues through target and rearm later cues on backward jumps.
+    def _snap(self, target: float, keep_fired: "int | None" = None,
+              *, skip_at_target: bool = False) -> None:
+        """Skip cues before the target. Jumps and backward snaps also skip cues at the target.
 keep_fired preserves the triggering entry against duplicate sync lines."""
         old_t = self.current_time()
         self._t0 = self._now() - target
+        at_target = skip_at_target or target < old_t
         self._jumped = {i for i, entry in enumerate(self._entries)
                         if entry.time < target or (entry.time == target
-                            and (target < old_t or i in self._jumped))}
-        if target < old_t:
-            self._fired = {i for i in self._fired if self._entries[i].time <= target}
-            # Cactbot skips callouts at the sync point as well as those before it.
-            self._fired |= {i for i, e in enumerate(self._entries)
-                            if e.time == target}
-        elif target > old_t:
+                            and (at_target or i in self._jumped))}
+        if target > old_t:
             skipped = [e.label for i, e in enumerate(self._entries)
                        if e.time < target and i not in self._fired
                        and i != keep_fired and not e.is_internal]
@@ -289,7 +322,9 @@ keep_fired preserves the triggering entry against duplicate sync lines."""
                          f"forward snap {old_t:.1f}s -> {target:.1f}s skipped "
                          f"{len(skipped)} entr{'y' if len(skipped) == 1 else 'ies'}: "
                          + ", ".join(skipped[:4])[:120])
-        self._fired |= {i for i, e in enumerate(self._entries) if e.time < target}
+        self._fired = {i for i in self._fired if self._entries[i].time <= target}
+        self._fired |= {i for i, e in enumerate(self._entries)
+                        if e.time < target or (at_target and e.time == target)}
         if keep_fired is not None:
             self._fired.add(keep_fired)
             if self._entries[keep_fired].time <= target:
@@ -312,9 +347,12 @@ keep_fired preserves the triggering entry against duplicate sync lines."""
                 self._jumped.add(i)
             self._fire(i, entry)
             if jump_ready:
+                if entry.jump < entry.time:
+                    self._recent_jumps[i] = now
                 # Only backward jumps rearm the entry for another loop.
                 self._snap(entry.jump,
-                           keep_fired=i if entry.jump >= entry.time else None)
+                           keep_fired=i if entry.jump >= entry.time else None,
+                           skip_at_target=True)
                 return
 
     def _fire(self, idx: int, entry: "TimelineEntry") -> None:

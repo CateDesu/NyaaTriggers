@@ -150,3 +150,26 @@ index 41551ee..7dd67ac 100644
    <package id="System.ValueTuple" version="4.5.0" targetFramework="net462" />
  </packages>
 \ No newline at end of file
+diff --git a/Source/Triggernometry/RealPlugin.cs b/Source/Triggernometry/RealPlugin.cs
+index 1d9d0a2..0709c50 100644
+--- a/Source/Triggernometry/RealPlugin.cs
++++ b/Source/Triggernometry/RealPlugin.cs
+@@ -382,6 +382,7 @@ namespace Triggernometry
+         public SimpleStringDelegate LastEncounterHook { get; set; }
+         public SimpleDoubleDelegate EncounterDurationHook { get; set; }
+         public TtsDelegate TtsPlaybackHook { get; set; }
++        public System.Action<string, Action> TtsActionPlaybackHook { get; set; }
+         public SoundDelegate SoundPlaybackHook { get; set; }
+         public CustomTriggerDelegate CustomTriggerHook { get; set; }
+         public static InstanceDelegate InstanceHook { get; set; }
+@@ -1657,5 +1658,9 @@ namespace Triggernometry
+                     return;
+                 }
+             }
+-            TtsPlaybackHook(text);
++            var actionHook = TtsActionPlaybackHook;
++            if (actionHook != null)
++                actionHook(text, a);
++            else
++                TtsPlaybackHook(text);
+         }

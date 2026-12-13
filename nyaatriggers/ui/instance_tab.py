@@ -8,18 +8,28 @@ from PyQt6.QtGui import QBrush, QColor, QTextCharFormat, QTextCursor
 from PyQt6.QtWidgets import QMenu
 
 from nyaatriggers.trigger_engine import Trigger, compile_user_regex, cooldown_source_id, _safe_search
+from nyaatriggers.game_locale import game_text, localized_metadata, unique_zone_name
 from nyaatriggers.locale_util import _
 from nyaatriggers.sequential import SequentialRunner
 from nyaatriggers.status_timer import StatusTimerRunner
 from nyaatriggers.tts import interrupt as tts_interrupt
 from nyaatriggers.telesto_client import _actor_int
 from nyaatriggers.dps_meter import METER_LOG_TYPES
-from nyaatriggers.timeline_engine import SYNC_LOG_TYPES, TimelineEngine
+from nyaatriggers.timeline_engine import SYNC_LOG_TYPES, SYNC_MAX_FIELD_COUNT, TimelineEngine
 
 from nyaatriggers import app_common as ac
 from nyaatriggers.app_common import (
-    _ABILITY_TYPES, _AbilityData, _DISPATCH_BUDGET_S, _hex_id, _prefill_name_tts, canonical_zone_name,
+    _ABILITY_TYPES, _AbilityData, _DISPATCH_BUDGET_S, _bare_fight_tag, _hex_id, _prefill_name_tts, canonical_zone_name,
 )
+
+
+def _zone_display_name(raw: str, canonical: str) -> str:
+    name = game_text(canonical)
+    return name if name != canonical else game_text(raw)
+
+
+def _matches_ability_filter(entry: dict, text: str) -> bool:
+    return not text or text in entry["line"].lower() or text in entry["ability_name"].lower()
 
 
 @lru_cache(maxsize=4096)
@@ -44,22 +54,23 @@ class InstanceTabMixin:
         self._actor_jobs[aid] = job
 
     def _on_ws_zone_changed(self, zone_id: int, zone_name: str) -> None:
-        """Accept ID-only zone updates and retain the ID for sidecar restarts."""
-        if not zone_id and not zone_name:
-            return
-        if not zone_name:
-            changed_id = zone_id and self._current_zone_id and zone_id != self._current_zone_id
-            if ((zone_id and zone_id == self._current_zone_id)
-                    or (not changed_id and not getattr(self, "_awaiting_zone_metadata", False))):
-                zone_name = self._current_zone
-            zone_name = zone_name or canonical_zone_name(zone_id)
-        self._apply_zone(zone_name, zone_id)
+        """Apply partial zone metadata and forward the resolved state to Triggernometry."""
+        if zone_id or zone_name:
+            previous_id = self._current_zone_id
+            previous_name = getattr(self, "_current_zone", "")
+            if getattr(self, "_awaiting_zone_metadata", False) and (zone_name or zone_id != previous_id):
+                previous_id, previous_name = 0, ""
+            zone_id, zone_name = ac.resolve_zone_metadata(previous_id, previous_name, zone_id, zone_name)
+            self._apply_zone(zone_name, zone_id)
+        bridge = getattr(self, "_triggernometry", None)
+        if bridge is not None:
+            bridge.feed_zone(zone_id, zone_name)
 
     @pyqtSlot(bool, str)
     def _on_status_changed(self, connected: bool, msg: str) -> None:
         self._connected = connected   # Connection state is independent of translated button text.
+        self._status_lbl.setText(f"● {_(msg)}")
         if connected:
-            self._status_lbl.setText(f"● {msg}")
             self._status_lbl.setStyleSheet("color:#a6e3a1; font-weight:bold;")
             self._conn_btn.setText(_("Disconnect"))
             self._zone_lbl.setText(self._zone_banner_text())
@@ -75,7 +86,6 @@ class InstanceTabMixin:
             self._in_game_combat = False
             self._current_fight_tag = ""
             self._me_id = ""
-            self._status_lbl.setText(f"● {msg}")
             self._status_lbl.setStyleSheet("color:#f38ba8; font-weight:bold;")
             self._conn_btn.setText(_("Connect"))
             self._zone_lbl.setText(self._zone_banner_text())
@@ -95,17 +105,18 @@ class InstanceTabMixin:
             self._plugin_link.send_clear()
 
     def _set_zone_aliases(self, zone: str, zone_id: int) -> None:
-        canon = canonical_zone_name(zone_id) if zone_id else ""
+        canon = canonical_zone_name(zone_id) if zone_id else unique_zone_name(ac._zone_names(), zone)
         self._match_zone = canon or zone
         self._zone_aliases = tuple(dict.fromkeys(name for name in (zone, canon) if name))
 
     def _zone_banner_text(self) -> str:
-        """Show the client zone and differing English alias, or mark a connected zone as unknown."""
+        """Show the localized zone and its English alias when available."""
         if not self._connected:
             return _("◉  No instance")
         if not self._awaiting_zone_metadata and self._current_zone:
-            label = f"◉  {self._current_zone}"
-            if self._match_zone and self._match_zone != self._current_zone:
+            zone = _zone_display_name(self._current_zone, self._match_zone)
+            label = f"◉  {zone}"
+            if self._match_zone and self._match_zone != zone:
                 label += f"   ·   {self._match_zone}"
             return label
         return _("◉  Instance unknown (connected mid-duty) - callouts are not zone-filtered")
@@ -126,10 +137,7 @@ class InstanceTabMixin:
         if track_zone is not None:
             track_zone(zone, zone_id)
         prev_zone_id = self._current_zone_id
-        known_ids = bool(zone_id and prev_zone_id)
-        changed_id = known_ids and zone_id != prev_zone_id
-        changed = (changed_id if known_ids else
-                   bool(zone and self._current_zone and zone != self._current_zone))
+        changed = ac.zone_identity_changed(prev_zone_id, self._current_zone, zone_id, zone)
         # Feed loss already cleared old work before this metadata arrived.
         first_metadata = getattr(self, "_awaiting_zone_metadata", False)
         if raw_zone or (changed and not first_metadata):
@@ -180,6 +188,9 @@ class InstanceTabMixin:
         self._current_fight_tag, _unused = self._fight_tag_for_zone(self._match_zone)
         self._zone_lbl.setText(self._zone_banner_text())
         self._append_zone_to_ability_log(self._current_zone)
+        reset = getattr(getattr(self, "_timeline", None), "reset", None)
+        if callable(reset):
+            reset()
         self._load_timeline_for_zone(self._match_zone)
         self._refresh_telesto_party()
         if self._mute_until_zone:
@@ -233,9 +244,16 @@ class InstanceTabMixin:
                      or (getattr(self, "_local_enabled", True)
                          and getattr(self, "_global_local_on_flag", True)))):
             # Zone resolution may have been delayed until combat start.
-            if game and not was and not self._timeline.upcoming():
+            if game and not was and not self._timeline.has_schedule():
                 self._load_timeline_for_zone(self._match_zone)
+            is_active = getattr(self._timeline, "is_active", None)
+            was_active = bool(is_active()) if callable(is_active) else False
             self._timeline.process_line(fields)
+            combat_end_reset = was and not game and self._timeline_reset_on_combat_end
+            if was_active and not is_active() and not combat_end_reset:
+                self._pending_timeline_events = []
+                self._plugin_link.send_clear(keep_dps=True)
+                self._push_timeline_to_plugin()
             if not waiting and not self._timeline.has_schedule():
                 self._queue_timeline_event(fields)
         # Only opted-in timelines reset on combat exit. Intermissions must preserve the clock.
@@ -246,6 +264,11 @@ class InstanceTabMixin:
 
         if not game and getattr(self, "_triggernometry_reload_pending", False):
             self._apply_pending_triggernometry_packs()
+        elif (was and not game and getattr(self, "_triggernometry_mode", False)
+              and not getattr(self, "_triggernometry_retry_stopped", False)
+              and self._triggernometry is not None and self._triggernometry.telesto_restart_pending()):
+            self._set_triggernometry_enabled(False)
+            self._set_triggernometry_enabled(True)
 
     @pyqtSlot(str)
     def _on_log_line(self, raw: str) -> None:
@@ -259,6 +282,8 @@ class InstanceTabMixin:
 
     def _dispatch_log_line(self, fields: list[str], raw: str) -> None:
         log_type = fields[0]
+        if log_type == "01" and self._dps_meter.is_repeated_raw_zone(raw):
+            return
         begin_activity = getattr(self, "_begin_activity_event", None)
         event_time = begin_activity() if begin_activity is not None else None
 
@@ -384,11 +409,19 @@ class InstanceTabMixin:
                      or (self._local_enabled and getattr(self, "_global_local_on_flag", True)))
                     and not self._timeline.has_schedule())):
             self._queue_timeline_event(fields)
+        is_wipe = (fields[0] == "33" and len(fields) > 3
+                   and fields[3].upper() == "4000000F")
         if (not getattr(self, "_awaiting_zone_metadata", False)
                 and (getattr(self, "_cactbot_mode", False)
                      or (self._local_enabled
                          and getattr(self, "_global_local_on_flag", True)))):
+            is_active = getattr(self._timeline, "is_active", None)
+            was_active = bool(is_active()) if callable(is_active) else False
             self._timeline.process_line(fields)
+            if was_active and not is_active() and not is_wipe:
+                self._pending_timeline_events = []
+                self._plugin_link.send_clear(keep_dps=True)
+                self._push_timeline_to_plugin()
         if self._local_enabled:
             for runner in list(self._seq_runners):
                 runner.try_advance(fields)
@@ -527,7 +560,7 @@ class InstanceTabMixin:
             if entry.get("is_zone"):
                 self._write_zone_line(entry["line"])
             elif self._ability_line_visible(entry):
-                if not ftext or ftext in entry["line"].lower():
+                if _matches_ability_filter(entry, ftext):
                     self._write_ability_line(
                         entry["line"], entry["color"],
                         entry["log_type"], entry["ability_name"],
@@ -539,15 +572,15 @@ class InstanceTabMixin:
         """Resolve the fight and zone pattern, escaping unknown zone names."""
         if not zone:
             return "", ""
+        aliases = (zone,)
+        if zone == getattr(self, "_match_zone", ""):
+            aliases = getattr(self, "_zone_aliases", ()) or aliases
         seen: dict[str, str] = {}
         for t in self._triggers:
             if t.fight and t.zone_regex and t.fight not in seen:
                 seen[t.fight] = t.zone_regex
         for fight, zrx in seen.items():
-            rx = compile_user_regex(zrx, re.IGNORECASE)
-            if rx is None:
-                continue
-            if _safe_search(rx, zone):
+            if _zone_pattern_matches(zrx, tuple(aliases)):
                 return fight, zrx
         return "", re.escape(zone)
 
@@ -568,7 +601,7 @@ class InstanceTabMixin:
         pending = self._pending_timeline_events
         if not pending and not TimelineEngine._is_combat_start(fields):
             return
-        fields = fields[:9]
+        fields = fields[:SYNC_MAX_FIELD_COUNT]
         if sum(len(value) for value in fields) > 16384:
             return
         if len(pending) >= 1024:
@@ -584,12 +617,20 @@ class InstanceTabMixin:
         self._current_fight_tag = (self._fight_tag_for_zone(self._match_zone)[0]
                                    if self._match_zone else "")
         fight = self._timeline_fight_tag(self._match_zone)
-        if fight == self._timeline_fight:
-            return
-        self._load_timeline_for_zone(self._match_zone)
+        if self._cactbot_mode and fight:
+            retry = fight == getattr(self, "_cactbot_timeline_retry", "")
+            # A late zone ID can select the index tag for an already active local fight.
+            promotes_fallback = (self._timeline_fight and fight != self._timeline_fight
+                                 and self._timeline_fight == _bare_fight_tag(self._current_fight_tag))
+            if retry or (promotes_fallback and self._timeline.is_active()):
+                self._load_timeline_for_zone(self._match_zone, preserve_time=True)
+                return
+        if fight != self._timeline_fight:
+            self._load_timeline_for_zone(self._match_zone)
 
     def _append_zone_to_ability_log(self, zone_name: str) -> None:
-        line = f"── {zone_name} ──" if zone_name else "── (No zone) ──"
+        name = _zone_display_name(zone_name, self._match_zone) if zone_name else _("(No zone)")
+        line = f"── {name} ──"
         entry: dict = {"is_zone": True, "line": line}
         self._ability_buffer.append(entry)
         self._write_zone_line(line)
@@ -620,10 +661,13 @@ class InstanceTabMixin:
             tgt       = fields[8]
             is_player = fields[5].startswith("10")
             try:
-                dur = f"  ({float(fields[4]):.1f}s)"
+                dur = "  " + _("({seconds:.1f}s)").format(seconds=float(fields[4]))
             except (ValueError, IndexError):
                 dur = ""
-            line = f"{ts}  {src}  applies  {status}  to {tgt}{dur}  [{status_id}]"
+            display = localized_metadata("Status", _hex_id(status_id), {"name": status})["name"]
+            summary = _("{source}  applies  {status}  to {target}{duration}").format(
+                source=src, status=display, target=tgt, duration=dur)
+            line = f"{ts}  {summary}  [{status_id}]"
             color = "#a8d8a8" if is_player else "#f4a261"
             entry = {"log_type": "26", "is_player": is_player,
                      "line": line, "color": color, "ability_name": status,
@@ -631,7 +675,7 @@ class InstanceTabMixin:
             self._ability_buffer.append(entry)
             if self._ability_line_visible(entry):
                 ftext = self._ability_filter_edit.text().strip().lower()
-                if not ftext or ftext in line.lower():
+                if _matches_ability_filter(entry, ftext):
                     self._write_ability_line(line, color, "26", status, status_id, src, tgt)
             return
 
@@ -643,24 +687,32 @@ class InstanceTabMixin:
         ts         = fields[1][11:19] if len(fields[1]) >= 19 else "??:??:??"
         src        = fields[3]
         ability_id = fields[4] if len(fields) > 4 else ""
-        ability    = ac._display_ability_name(fields[5], _hex_id(ability_id))
+        ident      = _hex_id(ability_id)
+        ability    = ac._display_ability_name(fields[5], ident)
+        display    = localized_metadata("Action", ident, {"name": ability})["name"]
 
         if log_type == "20":
             raw_ct = fields[8] if len(fields) > 8 else ""
             try:
-                ct = f" ({float(raw_ct):.1f}s)"
+                ct = " " + _("({seconds:.1f}s)").format(seconds=float(raw_ct))
             except (ValueError, IndexError):
                 ct = ""
-            line = f"{ts}  {src}  begins casting  {ability}{ct}  [{ability_id}]"
+            summary = _("{source}  begins casting  {ability}{duration}").format(
+                source=src, ability=display, duration=ct)
         elif log_type in ("21", "22"):
             target = fields[7] if len(fields) > 7 else ""
-            aoe    = "  (AOE)" if log_type == "22" else ""
-            line   = f"{ts}  {src}  uses  {ability}  on {target}{aoe}  [{ability_id}]" if target and target != src \
-                     else f"{ts}  {src}  uses  {ability}{aoe}  [{ability_id}]"
+            aoe = "  " + _("(AOE)") if log_type == "22" else ""
+            if target and target != src:
+                summary = _("{source}  uses  {ability}  on {target}{aoe}").format(
+                    source=src, ability=display, target=target, aoe=aoe)
+            else:
+                summary = _("{source}  uses  {ability}{aoe}").format(
+                    source=src, ability=display, aoe=aoe)
         else:
-            line = f"{ts}  {src}  cancels  {ability}  [{ability_id}]"
+            summary = _("{source}  cancels  {ability}").format(source=src, ability=display)
+        line = f"{ts}  {summary}  [{ability_id}]"
 
-        # Only ability lines 21 and 22 carry a target suitable for prefill.
+        # Prefill from the ability target on lines 21 and 22.
         target_name = fields[7].strip() if (log_type in ("21", "22") and len(fields) > 7) else ""
         color = "#a8d8a8" if is_player else "#f4a261"
         entry = {"log_type": log_type, "is_player": is_player,
@@ -671,7 +723,7 @@ class InstanceTabMixin:
 
         if self._ability_line_visible(entry):
             ftext = self._ability_filter_edit.text().strip().lower()
-            if not ftext or ftext in line.lower():
+            if _matches_ability_filter(entry, ftext):
                 self._write_ability_line(line, color, log_type, ability, ability_id, src, target_name)
 
     def _on_ability_context_menu(self, pos) -> None:

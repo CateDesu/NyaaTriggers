@@ -39,7 +39,7 @@ def bundle_bases() -> list[Path]:
 def data_root() -> Path:
     """Keep user files beside the executable or source entry points."""
     if getattr(sys, "frozen", False):
-        return Path(sys.executable).parent
+        return Path(sys.executable).resolve().parent
     return source_root()
 
 

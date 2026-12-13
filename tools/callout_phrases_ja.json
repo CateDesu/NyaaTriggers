@@ -243,6 +243,14 @@
     "display": "AoE＋沼",
     "reading": "AoE＋ぬま"
   },
+  "Accretion Earthquake 1?": {
+    "display": "混沌の泥土：じしん1回目？",
+    "reading": "でいど、じしんいっかいめ"
+  },
+  "Accretion Earthquake 2?": {
+    "display": "混沌の泥土：じしん2回目？",
+    "reading": "でいど、じしんにかいめ"
+  },
   "Acting {role}": {
     "display": "仮のロール：{role}",
     "reading": "かりのろーる：{role}"
@@ -275,6 +283,18 @@
     "display": "エアロ",
     "reading": "エアロ"
   },
+  "Aero III Assault": {
+    "display": "ずんずんエアロガ",
+    "reading": "ずんずんエアロガ"
+  },
+  "Aero III Assault?": {
+    "display": "ずんずんエアロガ?",
+    "reading": "ずんずんエアロガ?"
+  },
+  "Aetherlink": {
+    "display": "エーテルリンク",
+    "reading": "エーテルリンク"
+  },
   "Alch if Blue Tower": {
     "display": "青の塔ならアルケミー",
     "reading": "あおのとうならアルケミー"
@@ -290,6 +310,10 @@
   "Alch if {color1} or {color2} tower": {
     "display": "{color1}か{color2}の塔ならアルケミー",
     "reading": "{color1}か{color2}のとうならあるけみー"
+  },
+  "All Things Ending": {
+    "display": "消滅の脚",
+    "reading": "しょうめつのあし"
   },
   "Almagest": {
     "display": "アルマゲスト",
@@ -410,6 +434,10 @@
   "Attack only unshielded Gordius": {
     "display": "バリアのないゴルディオスだけを攻撃",
     "reading": "ばりあのないごるでぃおすだけをこうげき"
+  },
+  "Ave Maria/Indolent Will": {
+    "display": "アヴェ・マリア/惰眠の神気",
+    "reading": "アヴェマリアかだみんのしんき"
   },
   "Avoid Alchemy": {
     "display": "アルケミー回避",
@@ -1767,6 +1795,10 @@
     "display": "{safe}の間",
     "reading": "{safe}のあいだ"
   },
+  "Big Bang": {
+    "display": "突出",
+    "reading": "とっしゅつ"
+  },
   "Big Donut": {
     "display": "大きなドーナツ範囲",
     "reading": "おおきなどーなつはんい"
@@ -1791,6 +1823,14 @@
     "display": "鳥の線",
     "reading": "とりのせん"
   },
+  "Black Antilight": {
+    "display": "死者の暗黒光",
+    "reading": "ししゃのあんこくこう"
+  },
+  "Black Hole": {
+    "display": "ブラックホール",
+    "reading": "ブラックホール"
+  },
   "Black Hole, Start East": {
     "display": "ブラックホール、東から",
     "reading": "ぶらっくほーる、ひがしから"
@@ -1807,6 +1847,14 @@
     "display": "ブラックホール 開始:西",
     "reading": "ブラックホール かいし:にし"
   },
+  "Black Spark": {
+    "display": "ブラックスパーク",
+    "reading": "ブラックスパーク"
+  },
+  "Blackblood": {
+    "display": "ブラックブラッド",
+    "reading": "ブラックブラッド"
+  },
   "Bleed buster on {target}": {
     "display": "{target}に継続ダメージ付き強攻撃",
     "reading": "{target}にけいぞくだめーじつききょうこうげき"
@@ -1818,6 +1866,22 @@
   "Blizzard III": {
     "display": "ブリザガ",
     "reading": "ぶりざが"
+  },
+  "Blizzard III (castbar)": {
+    "display": "ブリザガ (詠唱)",
+    "reading": "ブリザガ (えいしょう)"
+  },
+  "Blizzard III 1": {
+    "display": "ブリザガ 1",
+    "reading": "ブリザガ 1"
+  },
+  "Blizzard III 2": {
+    "display": "ブリザガ 2",
+    "reading": "ブリザガ 2"
+  },
+  "Blizzard III Blowout": {
+    "display": "ひろげるブリザガ",
+    "reading": "ひろげるブリザガ"
   },
   "Blue": {
     "display": "青",
@@ -1914,6 +1978,26 @@
   "Bottom First ({event.estimatedRemainingDuration})": {
     "display": "下先",
     "reading": "したせん"
+  },
+  "Bowels of Agony": {
+    "display": "バウル・オブ・アゴニー",
+    "reading": "バウルオブアゴニー"
+  },
+  "Bowels of Agony (Chaos Enrage)": {
+    "display": "バウル・オブ・アゴニー（カオス時間切れ）",
+    "reading": "カオス、じかんぎれ"
+  },
+  "Bowels of Agony (Chaos Enrage)?": {
+    "display": "バウル・オブ・アゴニー（カオス時間切れ）？",
+    "reading": "カオス、じかんぎれ"
+  },
+  "Bowels of Agony (Enrage)": {
+    "display": "バウル・オブ・アゴニー (時間切れ)",
+    "reading": "バウルオブアゴニー、じかんぎれ"
+  },
+  "Bowels of Agony (Enrage)?": {
+    "display": "バウル・オブ・アゴニー (時間切れ)?",
+    "reading": "バウルオブアゴニー、じかんぎれ"
   },
   "Break Chain": {
     "display": "鎖を切る",
@@ -2187,9 +2271,17 @@
     "display": "猫の時間切れ攻撃",
     "reading": "ねこのじかんぎれこうげき"
   },
+  "Catastrophic Choice": {
+    "display": "二択のカタストロフ",
+    "reading": "にたくのカタストロフ"
+  },
   "Ceiling Weight": {
     "display": "罠: 鉄球",
     "reading": "わな: てっきゅう"
+  },
+  "Celestriad": {
+    "display": "スリースターズ",
+    "reading": "スリースターズ"
   },
   "Center": {
     "display": "中央",
@@ -2578,6 +2670,18 @@
   "Change puddles to water": {
     "display": "青い水に入れ替える",
     "reading": "あおいみずにいれかえる"
+  },
+  "Chaotic Flare": {
+    "display": "カオティックフレア",
+    "reading": "カオティックフレア"
+  },
+  "Chaotic Flood": {
+    "display": "カオティックフラッド",
+    "reading": "カオティックフラッド"
+  },
+  "Chaotic Holy": {
+    "display": "カオティックホーリー",
+    "reading": "カオティックホーリー"
   },
   "Charge => Run Through": {
     "display": "突進 => 移動",
@@ -3127,9 +3231,17 @@
     "display": "デバフ順に線を切る",
     "reading": "デバフじゅんにせんをきる"
   },
+  "Cyclone": {
+    "display": "たつまき",
+    "reading": "たつまき"
+  },
   "DPS Marked": {
     "display": "DPSマーキング",
     "reading": "DPSマーキング"
+  },
+  "Damning Edict": {
+    "display": "ダミングイーディクト",
+    "reading": "ダミングイーディクト"
   },
   "Dark": {
     "display": "闇",
@@ -3191,6 +3303,14 @@
     "display": "即死",
     "reading": "そくし"
   },
+  "Death Bolt": {
+    "display": "デスボルト",
+    "reading": "デスボルト"
+  },
+  "Death Bomb": {
+    "display": "デスボム",
+    "reading": "デスボム"
+  },
   "Death Sentence on {event.target}!": {
     "display": "{event.target}にデスセンテンス！",
     "reading": "{event.target}にですせんてんす！"
@@ -3198,6 +3318,18 @@
   "Death Sentence on {event.target}! ({event.estimatedRemainingDuration})": {
     "display": "{event.target}にデスセンテンス！",
     "reading": "{event.target}にですせんてんす！"
+  },
+  "Death Shriek": {
+    "display": "デスシュリーク",
+    "reading": "デスシュリーク"
+  },
+  "Death Surge": {
+    "display": "デスサージ",
+    "reading": "デスサージ"
+  },
+  "Death Wave": {
+    "display": "デスウェーブ",
+    "reading": "デスウェーブ"
   },
   "Defa First": {
     "display": "デファ先",
@@ -3242,6 +3374,10 @@
   "Defamations": {
     "display": "悪評",
     "reading": "あくひょう"
+  },
+  "Definition of Insanity": {
+    "display": "再構築",
+    "reading": "さいこうちく"
   },
   "Delay": {
     "display": "待機",
@@ -3642,6 +3778,22 @@
   "Double buster ({event.estimatedRemainingDuration})": {
     "display": "ダブルバスター",
     "reading": "ダブルバスター"
+  },
+  "Double-Trouble Trap 3": {
+    "display": "つぎつぎトラップ 3",
+    "reading": "つぎつぎトラップ 3"
+  },
+  "Double-trouble Trap 1": {
+    "display": "つぎつぎトラップ 1",
+    "reading": "つぎつぎトラップ 1"
+  },
+  "Double-trouble Trap 2": {
+    "display": "つぎつぎトラップ 2",
+    "reading": "つぎつぎトラップ 2"
+  },
+  "Down for the Count": {
+    "display": "ノックダウン",
+    "reading": "ノックダウン"
   },
   "Down, Soak Tower": {
     "display": "下へ→塔踏み",
@@ -4122,6 +4274,10 @@
   "EAST": {
     "display": "東",
     "reading": "ひがし"
+  },
+  "Earthquake": {
+    "display": "じしん",
+    "reading": "じしん"
   },
   "Earthquake - 1 HP": {
     "display": "地震、HP1",
@@ -4639,6 +4795,10 @@
     "display": "エクリプススタンピード",
     "reading": "エクリプススタンピード"
   },
+  "Edge of Death": {
+    "display": "生死の境界",
+    "reading": "せいしのきょうかい"
+  },
   "Edge, in Circles": {
     "display": "外周の円の中",
     "reading": "がいしゅうのえんのなか"
@@ -4782,6 +4942,10 @@
   "Exoflares": {
     "display": "ダークストリーム",
     "reading": "だーくすとりーむ"
+  },
+  "Explosion": {
+    "display": "爆発",
+    "reading": "ばくはつ"
   },
   "Eye Laser": {
     "display": "目のレーザー",
@@ -5039,6 +5203,10 @@
     "display": "{source} 牽制",
     "reading": "{source} けんせい"
   },
+  "Fell Forces": {
+    "display": "魔撃",
+    "reading": "まげき"
+  },
   "Fetters": {
     "display": "拘束",
     "reading": "こうそく"
@@ -5107,6 +5275,10 @@
     "display": "ファイガ",
     "reading": "ふぁいが"
   },
+  "Fire III/Blizzard III/Thunder III?": {
+    "display": "ファイガ/ブリザガ/サンダガ?",
+    "reading": "ファイガ、ブリザガ、サンダガ"
+  },
   "Fire Last": {
     "display": "最後は火",
     "reading": "さいごはひ"
@@ -5169,11 +5341,11 @@
   },
   "First + Accretion": {
     "display": "1番、混沌の泥土",
-    "reading": "1ばん、こんとんのでいど"
+    "reading": "いちばん、こんとんのでいど"
   },
   "First + Accretion ({event.estimatedRemainingDuration})": {
-    "display": "1番＋アクリション",
-    "reading": "いちばん＋アクリション"
+    "display": "1番、混沌の泥土 ({event.estimatedRemainingDuration})",
+    "reading": "いちばん、こんとんのでいど ({event.estimatedRemainingDuration})"
   },
   "First Alpha": {
     "display": "アルファ1番",
@@ -5247,6 +5419,10 @@
     "display": "ファイブ",
     "reading": "ファイブ"
   },
+  "Flagrant Fire III": {
+    "display": "めらめらファイガ",
+    "reading": "めらめらファイガ"
+  },
   "Flame Thrower": {
     "display": "火炎放射",
     "reading": "かえんほうしゃ"
@@ -5262,6 +5438,10 @@
   "Flare ({event.remainingDurationPlus(java.time.Duration.ofMillis(9300))})": {
     "display": "フレア",
     "reading": "フレア"
+  },
+  "Flare Diffusion": {
+    "display": "フレアディフュージョン",
+    "reading": "フレアディフュージョン"
   },
   "Flare on You": {
     "display": "自分にフレア",
@@ -5307,6 +5487,10 @@
     "display": "フラッド",
     "reading": "フラッド"
   },
+  "Flood of Naught": {
+    "display": "無の氾濫",
+    "reading": "むのはんらん"
+  },
   "Floor Spikes": {
     "display": "罠: 棘",
     "reading": "わな: とげ"
@@ -5326,6 +5510,34 @@
   "Foo": {
     "display": "テスト",
     "reading": "テスト"
+  },
+  "Forsaken": {
+    "display": "ミッシング",
+    "reading": "ミッシング"
+  },
+  "Forsaken 1": {
+    "display": "ミッシング 1",
+    "reading": "ミッシング 1"
+  },
+  "Forsaken 2": {
+    "display": "ミッシング 2",
+    "reading": "ミッシング 2"
+  },
+  "Forsaken 3": {
+    "display": "ミッシング 3",
+    "reading": "ミッシング 3"
+  },
+  "Forsaken 4": {
+    "display": "ミッシング 4",
+    "reading": "ミッシング 4"
+  },
+  "Forsaken Ground/Forsaken Bonds": {
+    "display": "ミッシング・グラウンド/ミッシング・ボンド",
+    "reading": "ミッシンググラウンドとボンド"
+  },
+  "Forsaken Null (Enrage)": {
+    "display": "ミッシング・ゼロ (時間切れ)",
+    "reading": "ミッシングゼロ、じかんぎれ"
   },
   "Four": {
     "display": "フォー",
@@ -5846,6 +6058,22 @@
   "Frost Lasers": {
     "display": "罠: 氷",
     "reading": "わな: こおり"
+  },
+  "Future's End/Past's End 1": {
+    "display": "未来の終焉/過去の終焉 1",
+    "reading": "みらいかかこのしゅうえん、いっかいめ"
+  },
+  "Future's End/Past's End 2": {
+    "display": "未来の終焉/過去の終焉 2",
+    "reading": "みらいかかこのしゅうえん、にかいめ"
+  },
+  "Future's End/Past's End 3": {
+    "display": "未来の終焉/過去の終焉 3",
+    "reading": "みらいかかこのしゅうえん、さんかいめ"
+  },
+  "Future's End/Past's End 4": {
+    "display": "未来の終焉/過去の終焉 4",
+    "reading": "みらいかかこのしゅうえん、よんかいめ"
   },
   "GO Left": {
     "display": "左へ",
@@ -6607,6 +6835,10 @@
     "display": "線取り",
     "reading": "せんとり"
   },
+  "Grand Cross": {
+    "display": "グランドクロス",
+    "reading": "グランドクロス"
+  },
   "Grand Cross Alpha: Go to middle": {
     "display": "グランドクロス・アルファ: 中央に",
     "reading": "ぐらんどくろす・あるふぁ: ちゅうおうに"
@@ -6618,6 +6850,26 @@
   "Graven Image ({event.estimatedRemainingDuration})": {
     "display": "グレイヴンイメージ",
     "reading": "グレイヴンイメージ"
+  },
+  "Graven Image 1": {
+    "display": "神々の像 1",
+    "reading": "かみがみのぞう 1"
+  },
+  "Graven Image 2": {
+    "display": "神々の像 2",
+    "reading": "かみがみのぞう 2"
+  },
+  "Graven Image 3": {
+    "display": "神々の像 3",
+    "reading": "かみがみのぞう 3"
+  },
+  "Gravitas": {
+    "display": "重力弾",
+    "reading": "じゅうりょくだん"
+  },
+  "Gravity III (Pop Window)": {
+    "display": "グラビガ（床を踏むタイミング）",
+    "reading": "グラビガ、ゆかをふむ"
   },
   "Green": {
     "display": "緑",
@@ -7007,6 +7259,18 @@
     "display": "フレースヴェルグバスター、ニーズヘッグクリーブ",
     "reading": "フレースヴェルグバスター、ニーズヘッグクリーブ"
   },
+  "Hyperdrive 1": {
+    "display": "ハイパードライブ 1",
+    "reading": "ハイパードライブ 1"
+  },
+  "Hyperdrive 2": {
+    "display": "ハイパードライブ 2",
+    "reading": "ハイパードライブ 2"
+  },
+  "Hyperdrive 3": {
+    "display": "ハイパードライブ 3",
+    "reading": "ハイパードライブ 3"
+  },
   "IN": {
     "display": "内側",
     "reading": "うちがわ"
@@ -7054,6 +7318,10 @@
   "Ice: Stack + don't move": {
     "display": "氷、頭割りして動かない",
     "reading": "こおり、あたまわりしてうごかない"
+  },
+  "Idyllic Will": {
+    "display": "睡魔の神気",
+    "reading": "すいまのしんき"
   },
   "Ifrit Woken": {
     "display": "覚醒イフリート",
@@ -7947,6 +8215,14 @@
     "display": "内側、{safe}",
     "reading": "うちがわ、{safe}"
   },
+  "Indulgent Will": {
+    "display": "聖母の神気",
+    "reading": "せいぼのしんき"
+  },
+  "Inferno/Tsunami": {
+    "display": "ほのお/つなみ",
+    "reading": "ほのおかつなみ"
+  },
   "Initial knockback on YOU": {
     "display": "自分に最初のノックバック",
     "reading": "じぶんにさいしょののっくばっく"
@@ -8018,6 +8294,10 @@
   "Inside, Stay { baitOut ? 'In' : 'Out'} ({event.estimatedRemainingDuration})": {
     "display": "内側、{ baitOut ? 'In' : 'Out'}で待機",
     "reading": "うちがわ、{ baitOut ? 'In' : 'Out'}でたいき"
+  },
+  "Intemperate Will/Gravitational Wave": {
+    "display": "撲殺の神気/重力波",
+    "reading": "ぼくさつのしんきかじゅうりょくは"
   },
   "Inter Then Cardinal": {
     "display": "斜め→十字",
@@ -8124,12 +8404,12 @@
     "reading": "うごきつづける"
   },
   "Kefka Says": {
-    "display": "ケフカの指示",
-    "reading": "けふかのしじ"
+    "display": "おちょくりソウル",
+    "reading": "おちょくりソウル"
   },
   "Kefka Says ({event.estimatedRemainingDuration})": {
-    "display": "ケフカの号令",
-    "reading": "ケフカのごうれい"
+    "display": "おちょくりソウル ({event.estimatedRemainingDuration})",
+    "reading": "おちょくりソウル ({event.estimatedRemainingDuration})"
   },
   "Kick on {hm.target} - Knock": {
     "display": "{hm.target}にキック、ノックバック",
@@ -8190,6 +8470,14 @@
   "Knock Buddy Back ({event.estimatedRemainingDuration})": {
     "display": "バディをノックバック",
     "reading": "バディをノックバック"
+  },
+  "Knock Down 1": {
+    "display": "着弾 1",
+    "reading": "ちゃくだん 1"
+  },
+  "Knock Down 2": {
+    "display": "着弾 2",
+    "reading": "ちゃくだん 2"
   },
   "Knockback": {
     "display": "ノックバック",
@@ -9315,6 +9603,18 @@
     "display": "光の線",
     "reading": "ひかりのせん"
   },
+  "Light of Judgment": {
+    "display": "裁きの光",
+    "reading": "さばきのひかり"
+  },
+  "Light of Judgment (Enrage)": {
+    "display": "裁きの光 (時間切れ)",
+    "reading": "さばきのひかり (じかんぎれ)"
+  },
+  "Light of Judgment (Enrage)?": {
+    "display": "裁きの光 (時間切れ)?",
+    "reading": "さばきのひかり (じかんぎれ)?"
+  },
   "Light parties": {
     "display": "4人頭割り",
     "reading": "よにんあたまわり"
@@ -9603,6 +9903,10 @@
     "display": "長い→短い",
     "reading": "ながい→みじかい"
   },
+  "Longitudinal Implosion/Latitudinal Implosion (castbar)": {
+    "display": "ヴァーティカルインプロージョン/ホリゾンタルインプロージョン (詠唱)",
+    "reading": "ヴァーティカルかホリゾンタル"
+  },
   "Look At Statue": {
     "display": "像を見る！",
     "reading": "ぞうをみる！"
@@ -9783,6 +10087,14 @@
     "display": "横の腕に注意",
     "reading": "よこのうでにちゅうい"
   },
+  "Look upon Me and Despair": {
+    "display": "ありのままのボクチン",
+    "reading": "ありのままのボクチン"
+  },
+  "Look upon Me and Despair (castbar)": {
+    "display": "ありのままのボクチン (詠唱)",
+    "reading": "ありのままのボクチン (えいしょう)"
+  },
   "Look {safe}": {
     "display": "{safe}を見る",
     "reading": "{safe}をみる"
@@ -9798,6 +10110,10 @@
   "MIDDLE": {
     "display": "中央",
     "reading": "ちゅうおう"
+  },
+  "Maddening Orchestra": {
+    "display": "狂気のオーケストラ",
+    "reading": "きょうきのオーケストラ"
   },
   "Maelstrom": {
     "display": "メイルシュトローム",
@@ -9818,6 +10134,14 @@
   "Man-Mode Activated": {
     "display": "マンモード発動",
     "reading": "マンモードはつどう"
+  },
+  "Mana Charge": {
+    "display": "マジックチャージ",
+    "reading": "マジックチャージ"
+  },
+  "Mana Release": {
+    "display": "マジックアウト",
+    "reading": "マジックアウト"
   },
   "Marker": {
     "display": "マーカー",
@@ -9851,6 +10175,10 @@
     "display": "{targets}にマーカー",
     "reading": "{targets}にまーかー"
   },
+  "Max": {
+    "display": "マキシマム",
+    "reading": "マキシマム"
+  },
   "Max Melee": {
     "display": "マックスメレー",
     "reading": "マックスメレー"
@@ -9882,6 +10210,22 @@
   "Merge debuff": {
     "display": "ペア割り",
     "reading": "ぺあわり"
+  },
+  "Meteor (Enrage)": {
+    "display": "メテオ (時間切れ)",
+    "reading": "メテオ (じかんぎれ)"
+  },
+  "Meteor (Enrage)?": {
+    "display": "メテオ (時間切れ)?",
+    "reading": "メテオ (じかんぎれ)?"
+  },
+  "Meteor (Exdeath Enrage)": {
+    "display": "メテオ (エクスデス 時間切れ)",
+    "reading": "メテオ (エクスデス じかんぎれ)"
+  },
+  "Meteor (Exdeath Enrage)?": {
+    "display": "メテオ (エクスデス 時間切れ)?",
+    "reading": "メテオ (エクスデス じかんぎれ)?"
   },
   "Meteor on you": {
     "display": "自分にメテオ",
@@ -10734,6 +11078,22 @@
   "Mutation β on YOU": {
     "display": "自分にミューテーションβ",
     "reading": "じぶんにみゅーてーしょんβ"
+  },
+  "Mystery Magic": {
+    "display": "なぞなぞマジック",
+    "reading": "なぞなぞマジック"
+  },
+  "Mystery Magic 1": {
+    "display": "なぞなぞマジック 1",
+    "reading": "なぞなぞマジック 1"
+  },
+  "Mystery Magic 2": {
+    "display": "なぞなぞマジック 2",
+    "reading": "なぞなぞマジック 2"
+  },
+  "Mystery Magic 3": {
+    "display": "なぞなぞマジック 3",
+    "reading": "なぞなぞマジック 3"
   },
   "N": {
     "display": "北",
@@ -13823,6 +14183,10 @@
     "display": "誘導",
     "reading": "ゆうどう"
   },
+  "Nothingness": {
+    "display": "無の波動",
+    "reading": "むのはどう"
+  },
   "Number {number}": {
     "display": "{number}番",
     "reading": "{number}ばん"
@@ -15243,6 +15607,10 @@
     "display": "マーキング - 外に移動し続ける",
     "reading": "まーきんぐ - そとにいどうしつづける"
   },
+  "Primordial Crust Quake?": {
+    "display": "混沌の土：じしん？",
+    "reading": "こんとんのつち、じしん"
+  },
   "Protean": {
     "display": "プロテアン",
     "reading": "プロテアン"
@@ -15391,6 +15759,10 @@
     "display": "床範囲",
     "reading": "ゆかはんい"
   },
+  "Pulse Wave": {
+    "display": "波動弾",
+    "reading": "はどうだん"
+  },
   "Punch on {hm.target}": {
     "display": "{hm.target}にパンチ",
     "reading": "{hm.target}にぱんち"
@@ -15494,6 +15866,10 @@
   "Quadruple Crossing - Leaping Right ({event.estimatedRemainingDuration})": {
     "display": "クアドラプルクロッシング 右跳び",
     "reading": "クアドラプルクロッシング みぎとび"
+  },
+  "Quake": {
+    "display": "クエイク",
+    "reading": "クエイク"
   },
   "RIGHT": {
     "display": "右",
@@ -15922,6 +16298,14 @@
   "Reprisal {source}": {
     "display": "{source} リプライザル",
     "reading": "{source} リプライザル"
+  },
+  "Revolting Ruin III 1": {
+    "display": "ばりばりルインガ 1",
+    "reading": "ばりばりルインガ 1"
+  },
+  "Revolting Ruin III 2": {
+    "display": "ばりばりルインガ 2",
+    "reading": "ばりばりルインガ 2"
   },
   "Right": {
     "display": "右",
@@ -17801,11 +18185,11 @@
   },
   "Second + Accretion": {
     "display": "2番、混沌の泥土",
-    "reading": "2ばん、こんとんのでいど"
+    "reading": "にばん、こんとんのでいど"
   },
   "Second + Accretion ({event.estimatedRemainingDuration})": {
-    "display": "2番＋アクリション",
-    "reading": "にばん＋アクリション"
+    "display": "2番、混沌の泥土 ({event.estimatedRemainingDuration})",
+    "reading": "にばん、こんとんのでいど ({event.estimatedRemainingDuration})"
   },
   "Second Alpha": {
     "display": "アルファ2番",
@@ -17934,6 +18318,22 @@
   "Shiva Circles": {
     "display": "シヴァサークル",
     "reading": "シヴァサークル"
+  },
+  "Shocking Impact": {
+    "display": "重衝撃",
+    "reading": "じゅうしょうげき"
+  },
+  "Shockwave": {
+    "display": "衝撃波",
+    "reading": "しょうげきは"
+  },
+  "Shockwave 1": {
+    "display": "衝撃波 1",
+    "reading": "しょうげきは 1"
+  },
+  "Shockwave 2": {
+    "display": "衝撃波 2",
+    "reading": "しょうげきは 2"
   },
   "Short": {
     "display": "短い",
@@ -18214,6 +18614,26 @@
   "Six": {
     "display": "シックス",
     "reading": "シックス"
+  },
+  "Slap Happy (castbar)": {
+    "display": "びんびんビンタ (詠唱)",
+    "reading": "びんびんビンタ (えいしょう)"
+  },
+  "Slap Happy 1": {
+    "display": "びんびんビンタ 1",
+    "reading": "びんびんビンタ 1"
+  },
+  "Slap Happy 2": {
+    "display": "びんびんビンタ 2",
+    "reading": "びんびんビンタ 2"
+  },
+  "Slap Happy 3": {
+    "display": "びんびんビンタ 3",
+    "reading": "びんびんビンタ 3"
+  },
+  "Slap Happy 4": {
+    "display": "びんびんビンタ 4",
+    "reading": "びんびんビンタ 4"
   },
   "Sleep Tether": {
     "display": "睡眠の線",
@@ -20147,6 +20567,10 @@
     "display": "スパーク3：{corners}",
     "reading": "すぱーく3：{corners}"
   },
+  "Spelldriver/Spellscatter/Spellwave": {
+    "display": "スペルハザード・ドライブ/スペルハザード・スキャッター/スペルハザード・ウェーブ",
+    "reading": "ドライブかスキャッターかウェーブ"
+  },
   "Spin": {
     "display": "回転",
     "reading": "かいてん"
@@ -20912,6 +21336,10 @@
     "reading": "たんく・ひーらーにあたまわり"
   },
   "Stack on You": {
+    "display": "自分に頭割り",
+    "reading": "じぶんにあたまわり"
+  },
+  "Stack on you": {
     "display": "自分に頭割り",
     "reading": "じぶんにあたまわり"
   },
@@ -22651,6 +23079,26 @@
     "display": "デス確保",
     "reading": "デスかくほ"
   },
+  "Stomp-a-Mole (castbar)": {
+    "display": "どんどこ地団駄 (詠唱)",
+    "reading": "どんどこじだんだ (えいしょう)"
+  },
+  "Stomp-a-Mole 1": {
+    "display": "どんどこ地団駄 1",
+    "reading": "どんどこじだんだ 1"
+  },
+  "Stomp-a-Mole 2": {
+    "display": "どんどこ地団駄 2",
+    "reading": "どんどこじだんだ 2"
+  },
+  "Stomp-a-Mole 3": {
+    "display": "どんどこ地団駄 3",
+    "reading": "どんどこじだんだ 3"
+  },
+  "Stomp-a-Mole 4": {
+    "display": "どんどこ地団駄 4",
+    "reading": "どんどこじだんだ 4"
+  },
   "Stone": {
     "display": "石",
     "reading": "いし"
@@ -22698,6 +23146,54 @@
   "Stored: Spread": {
     "display": "あとで散開",
     "reading": "あとでさんかい"
+  },
+  "Stray Apocalypse (castbar)": {
+    "display": "混沌の終末 (詠唱)",
+    "reading": "こんとんのしゅうまつ (えいしょう)"
+  },
+  "Stray Apocalypse 1 x6": {
+    "display": "混沌の終末 1 x6",
+    "reading": "エクサ、いっかいめ"
+  },
+  "Stray Apocalypse 2 x6": {
+    "display": "混沌の終末 2 x6",
+    "reading": "エクサ、にかいめ"
+  },
+  "Stray Apocalypse 3 x6": {
+    "display": "混沌の終末 3 x6",
+    "reading": "エクサ、さんかいめ"
+  },
+  "Stray Apocalypse 4 x6": {
+    "display": "混沌の終末 4 x6",
+    "reading": "エクサ、よんかいめ"
+  },
+  "Stray Apocalypse 5 x6": {
+    "display": "混沌の終末 5 x6",
+    "reading": "エクサ、ごかいめ"
+  },
+  "Stray Apocalypse 6 x6": {
+    "display": "混沌の終末 6 x6",
+    "reading": "エクサ、ろっかいめ"
+  },
+  "Stray Entropy": {
+    "display": "混沌の渦",
+    "reading": "こんとんのうず"
+  },
+  "Stray Flames": {
+    "display": "混沌の炎",
+    "reading": "こんとんのほのお"
+  },
+  "Stray Flames/Stray Spray": {
+    "display": "混沌の炎/混沌の水",
+    "reading": "こんとんのほのおか、こんとんのみず"
+  },
+  "Stray Spray": {
+    "display": "混沌の水",
+    "reading": "こんとんのみず"
+  },
+  "Stray Spray/Stray Flames": {
+    "display": "混沌の水/混沌の炎",
+    "reading": "こんとんのみずか、こんとんのほのお"
   },
   "Stretch Tether, Avoid Meteors": {
     "display": "線を伸ばす、メテオ回避",
@@ -23243,6 +23739,18 @@
     "display": "ティール",
     "reading": "ティール"
   },
+  "Tele-trouncing (castbar)": {
+    "display": "ずびずばテレポ (詠唱)",
+    "reading": "ずびずばテレポ (えいしょう)"
+  },
+  "Tele-trouncing 1": {
+    "display": "ずびずばテレポ 1",
+    "reading": "ずびずばテレポ 1"
+  },
+  "Tele-trouncing 2": {
+    "display": "ずびずばテレポ 2",
+    "reading": "ずびずばテレポ 2"
+  },
   "Test": {
     "display": "テスト",
     "reading": "テスト"
@@ -23334,6 +23842,42 @@
   "Tethers to Tanks then Spread": {
     "display": "タンクに線→散開",
     "reading": "タンクにせん→さんかい"
+  },
+  "The Decisive Battle": {
+    "display": "決戦",
+    "reading": "けっせん"
+  },
+  "The Path of Light 1": {
+    "display": "光の波動 1",
+    "reading": "ひかりのはどう 1"
+  },
+  "The Path of Light 2": {
+    "display": "光の波動 2",
+    "reading": "ひかりのはどう 2"
+  },
+  "The Path of Light 3": {
+    "display": "光の波動 3",
+    "reading": "ひかりのはどう 3"
+  },
+  "The Path of Light 4": {
+    "display": "光の波動 4",
+    "reading": "ひかりのはどう 4"
+  },
+  "The Path of Light 5": {
+    "display": "光の波動 5",
+    "reading": "ひかりのはどう 5"
+  },
+  "The Path of Light 6": {
+    "display": "光の波動 6",
+    "reading": "ひかりのはどう 6"
+  },
+  "The Path of Light 7": {
+    "display": "光の波動 7",
+    "reading": "ひかりのはどう 7"
+  },
+  "The Path of Light 8": {
+    "display": "光の波動 8",
+    "reading": "ひかりのはどう 8"
   },
   "Then Back": {
     "display": "次は後ろ",
@@ -23527,6 +24071,10 @@
     "display": "3番、{buddy}とペア、最初の線",
     "reading": "3ばん、{buddy}とぺあ、さいしょのせん"
   },
+  "Thrumming Thunder III": {
+    "display": "もりもりサンダガ",
+    "reading": "もりもりサンダガ"
+  },
   "Thunder": {
     "display": "雷",
     "reading": "かみなり"
@@ -23534,6 +24082,18 @@
   "Thunder Circles, Take to Sides": {
     "display": "雷サークル→横へ",
     "reading": "かみなりサークル→よこへ"
+  },
+  "Thunder III": {
+    "display": "サンダガ",
+    "reading": "サンダガ"
+  },
+  "Thunder III 1": {
+    "display": "サンダガ 1",
+    "reading": "サンダガ 1"
+  },
+  "Thunder III 2": {
+    "display": "サンダガ 2",
+    "reading": "サンダガ 2"
   },
   "Thunder! Stay Away!": {
     "display": "雷！離れる！",
@@ -23570,6 +24130,10 @@
   "Top Off Doom": {
     "display": "死の宣告→HP全回復",
     "reading": "しのせんこく→HPぜんかいふく"
+  },
+  "Tornado": {
+    "display": "トルネド",
+    "reading": "トルネド"
   },
   "Touch Green, First": {
     "display": "緑に触る、1番",
@@ -23755,6 +24319,10 @@
     "display": "蹂躙",
     "reading": "じゅうりん"
   },
+  "Trance": {
+    "display": "トランス",
+    "reading": "トランス"
+  },
   "Triangle": {
     "display": "三角",
     "reading": "さんかく"
@@ -23787,6 +24355,18 @@
     "display": "トライン",
     "reading": "トライン"
   },
+  "Trine 1": {
+    "display": "トライン 1",
+    "reading": "トライン 1"
+  },
+  "Trine 2": {
+    "display": "トライン 2",
+    "reading": "トライン 2"
+  },
+  "Trine 3": {
+    "display": "トライン 3",
+    "reading": "トライン 3"
+  },
   "Trines": {
     "display": "トライン",
     "reading": "トライン"
@@ -23814,6 +24394,10 @@
   "Tsunami": {
     "display": "津波",
     "reading": "つなみ"
+  },
+  "Tsunami/Inferno": {
+    "display": "つなみ/ほのお",
+    "reading": "つなみかほのお"
   },
   "Turn Towers Blue": {
     "display": "塔を青に",
@@ -23867,6 +24451,78 @@
     "display": "アルテマ",
     "reading": "アルテマ"
   },
+  "Ultima Blaster 1": {
+    "display": "アルテマブラスター 1",
+    "reading": "アルテマブラスター 1"
+  },
+  "Ultima Blaster 2": {
+    "display": "アルテマブラスター 2",
+    "reading": "アルテマブラスター 2"
+  },
+  "Ultima Blaster 3": {
+    "display": "アルテマブラスター 3",
+    "reading": "アルテマブラスター 3"
+  },
+  "Ultima Blaster 4": {
+    "display": "アルテマブラスター 4",
+    "reading": "アルテマブラスター 4"
+  },
+  "Ultima Blaster 5": {
+    "display": "アルテマブラスター 5",
+    "reading": "アルテマブラスター 5"
+  },
+  "Ultima Blaster 6": {
+    "display": "アルテマブラスター 6",
+    "reading": "アルテマブラスター 6"
+  },
+  "Ultima Blaster 7": {
+    "display": "アルテマブラスター 7",
+    "reading": "アルテマブラスター 7"
+  },
+  "Ultima Blaster 8": {
+    "display": "アルテマブラスター 8",
+    "reading": "アルテマブラスター 8"
+  },
+  "Ultima Repeater (castbar)": {
+    "display": "連続アルテマ (詠唱)",
+    "reading": "れんぞくアルテマ (えいしょう)"
+  },
+  "Ultima Repeater (castbar)?": {
+    "display": "連続アルテマ (詠唱)?",
+    "reading": "れんぞくアルテマ (えいしょう)?"
+  },
+  "Ultima Repeater 1": {
+    "display": "連続アルテマ 1",
+    "reading": "れんぞくアルテマ 1"
+  },
+  "Ultima Repeater 2": {
+    "display": "連続アルテマ 2",
+    "reading": "れんぞくアルテマ 2"
+  },
+  "Ultima Repeater 3": {
+    "display": "連続アルテマ 3",
+    "reading": "れんぞくアルテマ 3"
+  },
+  "Ultima Repeater 4": {
+    "display": "連続アルテマ 4",
+    "reading": "れんぞくアルテマ 4"
+  },
+  "Ultima Upsurge": {
+    "display": "どきどきアルテマ",
+    "reading": "どきどきアルテマ"
+  },
+  "Ultima Upsurge?": {
+    "display": "どきどきアルテマ?",
+    "reading": "どきどきアルテマ?"
+  },
+  "Ultimate Embrace": {
+    "display": "終末の双腕",
+    "reading": "しゅうまつのそうわん"
+  },
+  "Umbra Smash": {
+    "display": "アンブラスマッシュ",
+    "reading": "アンブラスマッシュ"
+  },
   "Under Boss, Dodge Orb Patterns": {
     "display": "ボスの下、オーブ配置回避",
     "reading": "ボスのした、オーブはいちかいひ"
@@ -23911,6 +24567,10 @@
     "display": "ウォール、エクセレンス、無敵のいずれかを使う",
     "reading": "うぉーる、えくせれんす、むてきのいずれかをつかう"
   },
+  "Vacuum Wave": {
+    "display": "真空波",
+    "reading": "しんくうは"
+  },
   "Vertical": {
     "display": "縦",
     "reading": "たて"
@@ -23934,6 +24594,10 @@
   "Vines Vines Vines": {
     "display": "蔦蔦蔦",
     "reading": "つたつたつた"
+  },
+  "Vitrophyre": {
+    "display": "岩石弾",
+    "reading": "がんせきだん"
   },
   "Vuln Down": {
     "display": "被ダメージ低下",
@@ -24435,6 +25099,10 @@
     "display": "ウェーブ4",
     "reading": "ウェーブ4"
   },
+  "Wave Cannon": {
+    "display": "波動砲",
+    "reading": "はどうほう"
+  },
   "West": {
     "display": "西",
     "reading": "にし"
@@ -24915,6 +25583,14 @@
     "display": "車輪: 横へ",
     "reading": "しゃりん: よこへ"
   },
+  "White Antilight": {
+    "display": "生者の暗黒光",
+    "reading": "せいじゃのあんこくこう"
+  },
+  "White Hole": {
+    "display": "ホワイトホール",
+    "reading": "ホワイトホール"
+  },
   "Wild Charges": {
     "display": "ワイルドチャージ",
     "reading": "ワイルドチャージ"
@@ -24930,6 +25606,10 @@
   "Wind ({event.estimatedRemainingDuration})": {
     "display": "風",
     "reading": "かぜ"
+  },
+  "Wings of Destruction": {
+    "display": "破壊の翼",
+    "reading": "はかいのつばさ"
   },
   "Wires and Baits": {
     "display": "ワイヤー＋誘導",

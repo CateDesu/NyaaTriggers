@@ -51,7 +51,7 @@ class CustomTriggeventMixin:
                                           and str(row.get("id", "")).startswith("nyaa:"))]
         for row in self._custom_triggevent:
             words = [text for step in row["steps"] if step["kind"] == "callout"
-                     for text in (step["text"], step["otherwise"]) if text]
+                     for text in (step["text"], step["otherwise"] if step["condition"] != "always" else "") if text]
             self._engine_inventory.append({
                 "source": "triggevent", "id": row["id"], "name": row["name"],
                 "fight": row["fight"], "group": "", "text": " / ".join(words),
@@ -89,6 +89,21 @@ class CustomTriggeventMixin:
                     candidate = row
                 rows.append(candidate)
         bridge.set_custom_triggers(rows)
+
+    def _publish_custom_triggevent(self, rows, *, previous_disabled=None):
+        current = {row["id"]: row for row in rows}
+        changed = {row["id"] for row in self._custom_triggevent if current.get(row["id"]) != row}
+        self._custom_triggevent = rows
+        self._custom_triggevent_error = ""
+        if previous_disabled is None:
+            self._sync_custom_triggevent()
+        else:
+            self._apply_engine_disabled("triggevent")
+            # set_disabled already cancels speech for IDs whose mute state changed.
+            changed.difference_update(previous_disabled ^ self._engine_disabled["triggevent"])
+        bridge = getattr(self, "_triggevent", None)
+        if changed and bridge is not None:
+            bridge.cancel_speech(changed)
 
     def _on_custom_triggevent_status(self, ok, message, generation):
         if _stale_gen(self._triggevent, generation):
@@ -134,9 +149,7 @@ class CustomTriggeventMixin:
                                 _("Your saved callouts could not be read. Fix the file before editing:\n{path}\n\n{error}")
                                 .format(path=custom.CUSTOM_FILE, error=exc))
             return
-        self._custom_triggevent = rows
-        self._custom_triggevent_error = ""
-        self._sync_custom_triggevent()
+        self._publish_custom_triggevent(rows)
         self._refresh_table()
         if original is not None:
             original = next((row for row in rows if row["id"] == original["id"]), None)
@@ -184,10 +197,8 @@ class CustomTriggeventMixin:
         if current is None:
             rows.append(updated)
         custom.save_triggers(rows)
-        self._custom_triggevent = rows
-        self._custom_triggevent_error = ""
         self._src_collapsed["engine"] = False
-        self._sync_custom_triggevent()
+        self._publish_custom_triggevent(rows)
         self._refresh_table()
         self._show_custom_triggevent_status()
         if hasattr(self, "_table"):
@@ -214,8 +225,7 @@ class CustomTriggeventMixin:
         except (OSError, ValueError, RecursionError) as exc:
             QMessageBox.warning(self, _("Could not save Triggevent callout"), str(exc))
             return
-        self._custom_triggevent = rows
-        self._sync_custom_triggevent()
+        self._publish_custom_triggevent(rows)
         self._refresh_table()
         self._show_custom_triggevent_status()
 

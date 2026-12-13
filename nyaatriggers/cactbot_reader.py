@@ -135,7 +135,7 @@ _HARVEST_JS = r"""
   var attachTries = 0;
   function attach() {
     var container = document.getElementById('popup-text-container');
-    // Report failure if the popup container does not appear within 30 seconds.
+    // Retry for about 30 seconds.
     if (!container) {
       attachTries++;
       if (attachTries < 100) { setTimeout(attach, 300); }
@@ -181,66 +181,120 @@ _HARVEST_JS = r"""
     });
     return true;
   };
+  var enumerateScheduled = false;
+  function scheduleEnumerate() {
+    if (enumerateScheduled) return;
+    enumerateScheduled = true;
+    setTimeout(function () {
+      enumerateScheduled = false;
+      applyAndEnumerateOnce();
+    }, 0);
+  }
   window.__nyaaCaptureOptions = function (options) {
     window.__nyaaCactbotOptions = options;
-    setTimeout(applyAndEnumerate, 0);
+    scheduleEnumerate();
   };
-  var bundledSets = null;
+  var trackedChunks = null, webpackLoad = null, seenModules = new Set(), retryModules = new Set();
+  var bundledSets = [], probeSeq = 0, lastChunkCount = 0, probing = false;
   function bundledTriggerSets() {
-    if (bundledSets !== null) return bundledSets;
-    bundledSets = [];
     var chunks = window.webpackChunkcactbot;
-    if (!Array.isArray(chunks)) return bundledSets;
-    var ids = new Set();
+    if (!Array.isArray(chunks) || chunks.push === Array.prototype.push) return [];
+    if (chunks !== trackedChunks) {
+      trackedChunks = chunks;
+      webpackLoad = null;
+      seenModules = new Set();
+      retryModules = new Set();
+      bundledSets = [];
+      lastChunkCount = 0;
+      var origPush = chunks.push;
+      if (typeof origPush === 'function' && !origPush.__nyaaWrapped) {
+        var wrappedPush = function () {
+          var result = origPush.apply(this, arguments);
+          if (!probing) scheduleEnumerate();
+          return result;
+        };
+        wrappedPush.__nyaaWrapped = true;
+        chunks.push = wrappedPush;
+      }
+    }
+    var newIds = new Set();
     chunks.forEach(function (chunk) {
-      Object.keys(chunk[1] || {}).forEach(function (id) { ids.add(id); });
+      Object.keys((chunk && chunk[1]) || {}).forEach(function (id) {
+        if (!seenModules.has(id) && !retryModules.has(id)) newIds.add(id);
+      });
     });
-    try {
-      chunks.push([['nyaa-reader'], {}, function (load) {
-        ids.forEach(function (id) {
-          try {
-            Object.values(load(id)).forEach(function (files) {
-              if (!files || typeof files !== 'object') return;
-              Object.keys(files).forEach(function (path) {
-                var set = files[path];
-                if (/\.(js|ts)$/.test(path) && set && Array.isArray(set.triggers))
-                  bundledSets.push(Object.assign({filename: path}, set));
-              });
-            });
-          } catch (e) {}
+    if (newIds.size || chunks.length !== lastChunkCount) {
+      retryModules.forEach(function (id) { newIds.add(id); });
+      retryModules.clear();
+      lastChunkCount = chunks.length;
+    }
+    if (!newIds.size) return bundledSets;
+    if (!webpackLoad) {
+      probing = true;
+      try {
+        chunks.push([['nyaa-reader-' + (++probeSeq)], {}, function (load) {
+          webpackLoad = load;
+        }]);
+      } catch (e) {}
+      probing = false;
+      lastChunkCount = chunks.length;
+    }
+    if (!webpackLoad) return bundledSets;
+    newIds.forEach(function (id) {
+      try {
+        var mod = webpackLoad(id);
+        seenModules.add(id);
+        if (!mod || typeof mod !== 'object') return;
+        Object.values(mod).forEach(function (files) {
+          if (!files || typeof files !== 'object') return;
+          Object.keys(files).forEach(function (path) {
+            var set = files[path];
+            if (/\.(js|ts)$/.test(path) && set && Array.isArray(set.triggers))
+              bundledSets.push(Object.assign({filename: path}, set));
+          });
         });
-      }]);
-    } catch (e) {}
+      } catch (e) {
+        retryModules.add(id);
+      }
+    });
     return bundledSets;
   }
-  var enumerated = false, tries = 0;
-  function applyAndEnumerate() {
-    tries++;
+  var lastReported = '', tries = 0, pollScheduled = false;
+  function applyAndEnumerateOnce() {
     var o = findOptions();
     if (o) {
       window.__nyaaSetDisabledTriggers(window.__nyaaDisabledTriggers || {});
-      if (!enumerated) {
-        var src = bundledTriggerSets().concat(window.__raidbossLoadedTriggers || [], o.Triggers || []);
-        var sets = new Map(), triggers = new Map();
-        src.forEach(function (set) { if (set && Array.isArray(set.triggers)) sets.set(set.id || set, set); });
-        function add(trigger, set) {
-          if (!trigger || !trigger.id) return;
-          triggers.set(trigger.id, {
-            id: trigger.id, name: trigger.id,
-            zone: set.zoneName || set.__zone || set.id || (set.zoneId != null ? String(set.zoneId) : ''),
-          });
-        }
-        src.forEach(function (set) {
-          if (!set || (Array.isArray(set.triggers) && sets.get(set.id || set) !== set)) return;
-          if (Array.isArray(set.triggers)) {
-            set.triggers.concat(set.timelineTriggers || []).forEach(function (trigger) { add(trigger, set); });
-          } else add(set, set);
+      var src = bundledTriggerSets().concat(window.__raidbossLoadedTriggers || [], o.Triggers || []);
+      var sets = new Map(), triggers = new Map();
+      src.forEach(function (set) { if (set && Array.isArray(set.triggers)) sets.set(set.id || set, set); });
+      function add(trigger, set) {
+        if (!trigger || !trigger.id) return;
+        triggers.set(trigger.id, {
+          id: trigger.id, name: trigger.id,
+          zone: set.zoneName || set.__zone || set.id || (set.zoneId != null ? String(set.zoneId) : ''),
         });
-        var list = Array.from(triggers.values());
-        if (list.length) { enumerated = true; report('triggers', JSON.stringify(list)); }
+      }
+      src.forEach(function (set) {
+        if (!set || (Array.isArray(set.triggers) && sets.get(set.id || set) !== set)) return;
+        if (Array.isArray(set.triggers)) {
+          set.triggers.concat(set.timelineTriggers || []).forEach(function (trigger) { add(trigger, set); });
+        } else add(set, set);
+      });
+      var list = Array.from(triggers.values());
+      if (list.length) {
+        var payload = JSON.stringify(list);
+        if (payload !== lastReported) { lastReported = payload; report('triggers', payload); }
       }
     }
-    if (tries < 40) setTimeout(applyAndEnumerate, 500);
+  }
+  function applyAndEnumerate() {
+    pollScheduled = false;
+    tries++;
+    applyAndEnumerateOnce();
+    if (tries < 40 && !pollScheduled) {
+      pollScheduled = true;
+      setTimeout(applyAndEnumerate, 500);
+    }
   }
   applyAndEnumerate();
 })();
@@ -257,7 +311,7 @@ class _Bridge(QObject):
 
 class CactbotReader(QObject):
     callout = pyqtSignal(str, str)   # text, severity in {info, alert, alarm}
-    tts     = pyqtSignal(str)        # exact spoken cactbotSay text
+    tts     = pyqtSignal(str)        # cactbotSay text after replacements
     status  = pyqtSignal(bool, str)  # active, message
     triggers_enumerated = pyqtSignal(str)  # JSON [{id, name, zone}] if the page exposes its triggers
     phrase_seen = pyqtSignal(str)
@@ -411,7 +465,7 @@ class CactbotReader(QObject):
             pass
 
     def set_replacements(self, rules: list) -> None:
-        """Replace callout rules atomically. An empty result silences the callout."""
+        """Replace rules atomically. An empty result drops that popup or speech message."""
         self._replacements = list(rules or [])
 
     def seen_phrases(self) -> list:

@@ -59,8 +59,8 @@ is treated as diagnostics.
 
 Releases bundle the engine jar and Liberica JRE 17. Source users can install Java 17 and download the jar through **Settings - Program - Update Triggevent Engine**.
 
-Release packaging pins Liberica `17.0.21+11`, which includes the
-[October runtime security fixes](https://bell-sw.com/blog/liberica-jdk-8u512-11-0-33-17-0-21-21-0-13-25-0-5-and-27-0-1-builds-are-generally-available/).
+Release packaging pins Liberica `17.0.21.1+5`, which includes the
+[November runtime security fixes](https://docs.bell-sw.com/security/advisories/BELL-SA-2026-12/).
 It also applies the [official certificate mitigation](https://ops.java/emudhra)
 for [CVE-2026-91403](https://www.oracle.com/security-alerts/alert-cve-2026-91403.html)
 using the pinned list of all 16 compromised eMudhra certificate variants.

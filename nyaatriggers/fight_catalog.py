@@ -295,7 +295,9 @@ class FightPickerDialog(QDialog):
 
     def _filter_item(self, item: QTreeWidgetItem, q: str, force: bool = False) -> bool:
         target = item.data(0, Qt.ItemDataRole.UserRole)
-        self_match = force or (not q) or (q in item.text(0).lower())
+        self_match = (force or (not q) or (q in item.text(0).lower())
+                      or (isinstance(target, str) and target != self._UNCATEGORISED
+                          and q in target.lower()))
         any_child_visible = False
         for i in range(item.childCount()):
             any_child_visible = self._filter_item(item.child(i), q, force or self_match) or any_child_visible

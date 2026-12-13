@@ -32,11 +32,12 @@ class UpdaterUiMixin:
         self._install_in_flight = False
         self._update_action = "install"   # "install" | "openpage" | "restart"
         self._update_applied_version = None
+        self._update_restart_pending = False
         # The banner also shows cactbot failures. Only update offers can be snoozed.
         self._update_banner_mode = "update"
 
     def _update_live_dps(self) -> None:
-        """Keep reviewed and final pulls visible until new damage returns the meter to live."""
+        """Show the selected pull or current snapshot. Return to live when outgoing damage first appears."""
         title_lbl = getattr(self, "_dps_live_title", None)
         table = getattr(self, "_dps_live_table", None)
         if title_lbl is None or table is None:
@@ -390,7 +391,9 @@ class UpdaterUiMixin:
             self._snooze_offered_update()
             QDesktopServices.openUrl(QUrl(rel.html_url or updater.RELEASES_URL))
             return
-        if self._install_in_flight:
+        if (self._install_in_flight
+                or getattr(self, "_exit_teardown_started", False)
+                or getattr(self, "_quitting_for_handoff", False)):
             return
         kind = updater.install_kind()
         verb = (_("pull the latest code with git") if kind == "git" else
@@ -400,6 +403,15 @@ class UpdaterUiMixin:
             _("This will {action} and then restart NyaaTriggers. Continue?").format(action=verb),
         ) != ac.QMessageBox.StandardButton.Yes:
             return
+        # A deferred exit or overlapping install can start while the dialog is open.
+        if (self._install_in_flight
+                or getattr(self, "_exit_teardown_started", False)
+                or getattr(self, "_quitting_for_handoff", False)
+                or getattr(self, "_windows_handoff_committed", False)
+                or getattr(self, "_pending_exit_retry", None) is not None):
+            return
+        # A second check can update the banner during confirmation.
+        self._pending_release = rel
         self._upd_progress.setRange(0, 0)
         self._upd_progress.setVisible(True)
         for b in (self._upd_install_btn, self._upd_notes_btn, self._upd_dismiss_btn):
@@ -455,6 +467,7 @@ class UpdaterUiMixin:
         if self._pending_release is not None:
             self._update_applied_version = self._pending_release.version
             self._snooze_offered_update()
+        self._update_restart_pending = True
         self._upd_msg.setText(_("Update installed - restart to finish."))
         if ac.QMessageBox.question(
             self, _("Restart"),
@@ -462,42 +475,77 @@ class UpdaterUiMixin:
         ) == ac.QMessageBox.StandardButton.Yes:
             self._restart_for_update()
         else:
-            # The files are updated but the running process still uses the old build.
-            self._upd_msg.setText(
-                _("Update installed - the files on disk are now the new version. "
-                  "Restart NyaaTriggers soon to run it."))
-            self._update_action = "restart"
-            self._upd_install_btn.setText(_("Restart now"))
-            self._upd_install_btn.setVisible(True)
-            self._upd_install_btn.setEnabled(True)
-            self._upd_dismiss_btn.setVisible(True)
-            self._upd_notes_btn.setVisible(False)
+            self._show_restart_banner()
+
+    def _show_restart_banner(self) -> None:
+        # The files are updated but the running process still uses the old build.
+        self._update_banner_mode = "update"
+        self._upd_msg.setText(
+            _("Update installed - the files on disk are now the new version. "
+              "Restart NyaaTriggers soon to run it."))
+        self._update_action = "restart"
+        self._upd_install_btn.setText(_("Restart now"))
+        self._upd_install_btn.setVisible(True)
+        self._upd_install_btn.setEnabled(True)
+        self._upd_dismiss_btn.setVisible(True)
+        self._upd_notes_btn.setVisible(False)
+        self._update_banner.setVisible(True)
+
+    def _abort_update_restart(self, error) -> None:
+        if getattr(self, "_pending_exit_retry", None) is not None:
+            self._clear_pending_exit_retry()
+        if getattr(self, "_exit_teardown_started", False):
+            self._exit_teardown_started = False
+            restore = getattr(self, "_restore_after_aborted_exit", tts_resume)
+            restore()
+        if getattr(self, "_prog_tab", None) is not None:
+            self._teardown_step("prog tab refresh", lambda: self._prog_tab.refresh())
+        if getattr(self, "_update_restart_pending", False):
+            self._show_restart_banner()
+        ac.exit_warning(
+            self, _("Restart failed"),
+            _("Could not restart automatically: {error}\n\n"
+              "Please close and reopen NyaaTriggers to finish the update.").format(error=error))
 
     def _restart_for_update(self) -> None:
+        if (getattr(self, "_exit_warning_open", False)
+                or getattr(self, "_quitting_for_handoff", False)
+                or getattr(self, "_install_in_flight", False)):
+            return
+        if not self._exit_saves_ready(self._restart_for_update):
+            err = getattr(self, "_exit_save_error", None)
+            if err is not None:
+                self._abort_update_restart(err)
+            return
         step = self._teardown_step
-        self._stop_background_timers()
-        step("clear status timers", lambda: self._clear_status_timers())
-        step("clear seq runners", lambda: self._clear_seq_runners())
-        step("settings save flush", lambda: self._flush_pending_settings_save())
-        step("meter encounter finalize", lambda: self._finalize_live_encounter())
-        step("ws disconnect", lambda: self._ws.disconnect_from())
-        # This path bypasses closeEvent, so finalize the pull capture here too.
-        step("pull capture finalize", lambda: self._pull_capture.close())
-        step("cactbot reader stop", lambda: self._stop_cactbot_reader())
-        # exec would kill the escalation thread before it stops a stubborn child.
-        step("triggevent stop", lambda: self._stop_sidecar("_triggevent", wait=True))
-        step("triggernometry stop", lambda: self._stop_sidecar("_triggernometry", wait=True))
-        step("telesto stop", lambda: self._stop_sidecar("_telesto_client"))
-        step("plugin link stop", lambda: self._stop_sidecar("_plugin_link"))
+        if not getattr(self, "_exit_teardown_started", False):
+            self._stop_background_timers()
+            step("clear status timers", lambda: self._clear_status_timers())
+            step("clear seq runners", lambda: self._clear_seq_runners())
+            step("settings save flush", lambda: self._flush_pending_settings_save())
+            step("meter encounter finalize",
+                 lambda: self._finalize_live_encounter(timeout=0.0, close_activity=False))
+            step("ws disconnect", lambda: self._ws.disconnect_from())
+            step("pull capture finalize", lambda: self._pull_capture.close())
+            step("cactbot reader stop", lambda: self._stop_cactbot_reader())
+            # exec would kill the escalation thread before it stops a stubborn child.
+            step("triggevent stop", lambda: self._stop_sidecar("_triggevent", wait=True))
+            step("triggernometry stop", lambda: self._stop_sidecar("_triggernometry", wait=True))
+            step("telesto stop", lambda: self._stop_sidecar("_telesto_client"))
+            step("plugin link stop", lambda: self._stop_sidecar("_plugin_link"))
+        if not self._exit_saves_ready(self._restart_for_update, finalize=True):
+            err = getattr(self, "_exit_save_error", None)
+            if err is not None:
+                self._abort_update_restart(err)
+            return
+        if getattr(self, "_prog_sessions", None) is not None:
+            step("prog sessions close", lambda: self._prog_sessions.close())
         try:
             updater.relaunch()
         except Exception as exc:  # noqa: BLE001
-            tts_resume()
-            ac.QMessageBox.warning(
-                self, _("Restart failed"),
-                _("Could not restart automatically: {error}\n\n"
-                  "Please close and reopen NyaaTriggers to finish the update.").format(error=exc))
-        finally:
+            self._abort_update_restart(exc)
+        else:
+            self._exit_teardown_started = False
             self._triggernometry_retry_stopped = False
             self._triggevent_stopping = False
             recovery = getattr(self, "_triggevent_recovery", None)
@@ -520,7 +568,7 @@ class UpdaterUiMixin:
         self._maybe_update_triggevent(manual=True)
 
     def _maybe_update_triggevent(self, manual: bool = False) -> None:
-        """Rebuild in the background. Manual requests always receive feedback."""
+        """Run the engine update in a worker and show the result of completed manual checks."""
         channel = "stable"
         # Serialize builds and remember overlapping manual requests for feedback.
         if getattr(self, "_te_update_running", False):
@@ -604,7 +652,7 @@ class UpdaterUiMixin:
                         _atomic_write_json(ac._REPO_RETIRED_FILE, rdata, indent=2)
                 except Exception:  # noqa: BLE001
                     pass
-                # Write the stamp last so incomplete downloads are ignored.
+                # Stamp the trigger cache even if the optional retirement refresh failed.
                 _atomic_write_json(ac._REPO_TRIGGERS_VERSION, _VERSION)
                 self._trig_update_signal.emit(btn, f"ok:{len(data)}")
             except Exception as exc:

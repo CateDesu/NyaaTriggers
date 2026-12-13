@@ -14,6 +14,8 @@ from pathlib import Path
 from PyQt6.QtCore import QObject, pyqtSlot
 
 from nyaatriggers import drop_log
+from nyaatriggers.app_common import resolve_zone_metadata, zone_identity_changed
+from nyaatriggers.combatant_responses import _zone_boundary
 
 _ABILITY_TYPES = {"20", "21", "22"}
 _WIPE_COMMAND = "4000000F"
@@ -38,12 +40,12 @@ def _sanitize(name: str) -> str:
 
 
 class PullCapture(QObject):
-    def __init__(self, log_dir: Path, parent=None, *, state_snapshot=None) -> None:
+    def __init__(self, log_dir: Path, parent=None, *, state_snapshot=None, replay_context=None) -> None:
         super().__init__(parent)
         self._log_dir = Path(log_dir)
         self._recording = False
         self._in_pull = False
-        self._buffer: "deque[tuple[float, str, tuple[str, ...]]]" = deque()
+        self._buffer: "deque[tuple[float, str, tuple[str, ...], int | None]]" = deque()
         self._buffer_bytes = 0
         self._fh = None
         self._path: "Path | None" = None
@@ -55,9 +57,12 @@ class PullCapture(QObject):
         self._zone = ""
         self._zone_id = 0
         self._zone_name = ""
+        self._last_raw_zone = ""
         self._awaiting_zone_metadata = False
         self._warned_write = False
         self._state_snapshot = state_snapshot or (lambda: ())
+        self._replay_context = replay_context or (lambda: (None, 0))
+        self._checkpoint = None
         self.context = lambda: ("", "")
 
     def set_recording(self, recording: bool) -> None:
@@ -68,6 +73,7 @@ class PullCapture(QObject):
         if recording:
             self._warned_write = False
         else:
+            self._checkpoint = None
             self._buffer.clear()
             self._buffer_bytes = 0
             self._finalize("ended")
@@ -81,15 +87,23 @@ class PullCapture(QObject):
         if self._in_pull:
             self._write(line)
             return
+        self._buffer_line(line)
+
+    def _buffer_line(self, line: str, *, already_observed=False) -> None:
         now = time.monotonic()
-        # raw_message arrives before WSClient applies this frame to its state cache.
-        self._buffer.append((now, line, self._state_snapshot()))
+        context, sequence = self._replay_context()
+        if not self._buffer and context is not None:
+            self._checkpoint = context.copy()
+        self._buffer.append((now, line, self._state_snapshot(), None if already_observed else sequence))
         self._buffer_bytes += len(line.encode("utf-8"))
         cutoff = now - _PRE_PULL_SECONDS
         while self._buffer and (self._buffer[0][0] < cutoff
                                 or len(self._buffer) > _PRE_PULL_MAX_MESSAGES
                                 or self._buffer_bytes > _PRE_PULL_MAX_BYTES):
-            self._buffer_bytes -= len(self._buffer.popleft()[1].encode("utf-8"))
+            _ts, evicted, _state, sequence = self._buffer.popleft()
+            self._buffer_bytes -= len(evicted.encode("utf-8"))
+            if self._checkpoint is not None and sequence is not None:
+                self._checkpoint.advance(evicted, sequence)
 
     @pyqtSlot(str)
     def on_log_line(self, raw: str) -> None:
@@ -97,7 +111,21 @@ class PullCapture(QObject):
             return
         fields = raw.split("|")
         if fields[0] == "01":
+            boundary = _zone_boundary(raw)
+            if (raw == self._last_raw_zone
+                    and boundary is not None and boundary[1] == self._zone_id != 0):
+                if not self._recording:
+                    return
+                context, _sequence = self._replay_context()
+                # The raw frame omits requests that were still outstanding at arrival.
+                if context is not None and (floor := context.response_floor()) is not None:
+                    if self._in_pull:
+                        self._write(floor)
+                    else:
+                        self._buffer_line(floor, already_observed=True)
+                return
             if len(fields) > 3:
+                self._last_raw_zone = raw if boundary is not None else ""
                 try:
                     self._zone_id = int(fields[2], 16)
                 except ValueError:
@@ -107,11 +135,13 @@ class PullCapture(QObject):
             if not self._recording:
                 return
             self._finalize("reset")
+            self._checkpoint = None
             self._buffer.clear()
             self._buffer_bytes = 0
             # Keep the zone boundary for replay when ChangeZone is unavailable.
-            self.on_raw_message(json.dumps({"type": "LogLine", "rawLine": raw,
-                                            "line": fields}))
+            # The live checkpoint already includes this boundary and its response floor.
+            self._buffer_line(json.dumps({"type": "LogLine", "rawLine": raw, "line": fields}),
+                              already_observed=True)
             return
         if not self._in_pull:
             if (fields[0] in _ABILITY_TYPES and len(fields) > 2
@@ -132,10 +162,10 @@ class PullCapture(QObject):
         if not zone_id and not name:
             return
         previous_name = self._zone_name or (self._zone if self._in_pull else "")
-        known_ids = bool(zone_id and self._zone_id)
-        changed = (zone_id != self._zone_id if known_ids else
-                   bool(name and previous_name and name != previous_name))
-        changed = changed and not self._awaiting_zone_metadata
+        if self._awaiting_zone_metadata:
+            previous_name = ""
+        zone_id, name = resolve_zone_metadata(self._zone_id, previous_name, zone_id, name)
+        changed = zone_identity_changed(self._zone_id, previous_name, zone_id, name)
         self._awaiting_zone_metadata = False
         if changed or name:
             self._zone_name = name
@@ -145,8 +175,10 @@ class PullCapture(QObject):
             if self._in_pull:
                 self._fight, self._zone = self.context()
             return
+        self._last_raw_zone = ""
         if self._in_pull:
             self._finalize("reset")
+        self._checkpoint = None
         self._buffer.clear()
         self._buffer_bytes = 0
 
@@ -157,7 +189,9 @@ class PullCapture(QObject):
             self._finalize("feed-lost")
             self._zone_id = 0
             self._zone_name = ""
+            self._last_raw_zone = ""
             self._awaiting_zone_metadata = True
+            self._checkpoint = None
             self._buffer.clear()
             self._buffer_bytes = 0
 
@@ -196,8 +230,13 @@ class PullCapture(QObject):
         state = self._buffer[0][2] if self._buffer else self._state_snapshot()
         for line in state:
             self._write(line.replace("\r", " ").replace("\n", " "))
-        for _ts, line, _state in self._buffer:
+        if self._checkpoint is not None:
+            seed = self._checkpoint.seed()
+            if seed is not None:
+                self._write(seed)
+        for _ts, line, _state, _sequence in self._buffer:
             self._write(line)
+        self._checkpoint = None
         self._buffer.clear()
         self._buffer_bytes = 0
 

@@ -1,5 +1,5 @@
 # Avoid stalled TT arrow waits when buff durations cross the old cutoff.
-# Apply after dmu-crash-guards.patch against the engine pin in build.sh.
+# For rollback, apply after dmu-crash-guards.patch.
 diff --git a/triggers/triggers-dt/src/main/java/gg/xp/xivsupport/triggers/ultimate/DMU.java b/triggers/triggers-dt/src/main/java/gg/xp/xivsupport/triggers/ultimate/DMU.java
 --- a/triggers/triggers-dt/src/main/java/gg/xp/xivsupport/triggers/ultimate/DMU.java
 +++ b/triggers/triggers-dt/src/main/java/gg/xp/xivsupport/triggers/ultimate/DMU.java

@@ -9,7 +9,6 @@ from unittest.mock import patch
 from PyQt6 import sip
 from PyQt6.QtCore import QCoreApplication, QEvent
 
-from nyaatriggers import app_common as ac
 from nyaatriggers.telesto_client import TelestoClient
 from nyaatriggers.trigger_engine import Trigger
 from nyaatriggers.triggevent_bridge import TriggeventBridge

@@ -103,18 +103,29 @@ JOB_MAP = {
 
 
 def _strip_num_prefix(s: str) -> str:
-    while True:
-        stripped = re.sub(r'^\d+[\d.]* ?[-–:] ?', '', s).strip()
-        if stripped == s:
-            break
-        s = stripped
-    return s
+    return re.sub(r'^(?:\d[\d.]* ?[-–:] ?[ \t]*)++', '', s.strip()).strip()
+
+
+_ATTRIBUTION_RE = re.compile(
+    r'[\(\[]?\b(?:originally made by|made by|credit|from|by)\s+[^\s\)\]]',
+    re.I,
+)
 
 
 def _strip_attribution(s: str) -> str:
     # Trailing credits must not change names such as Made By Heaven.
-    out = re.sub(r'\s*[\(\[]?\b(from|by|credit|made by|originally made by)\s+[^\)\]]+[\)\]]?\s*$', '', s, flags=re.I).strip()
-    return out or s.strip()
+    text = s.rstrip()
+    if not text:
+        return ''
+    # An attribution suffix cannot cross an earlier closing bracket.
+    last_close = max(text.rfind(')', 0, len(text) - 1),
+                     text.rfind(']', 0, len(text) - 1))
+    tail = text[last_close + 1:]
+    match = _ATTRIBUTION_RE.search(tail)
+    if not match:
+        return text.strip()
+    out = text[:last_close + 1 + match.start()].strip()
+    return out or text.strip()
 
 
 def _normalize_fight_name(name: str) -> str:
@@ -179,7 +190,7 @@ def path_to_fight(path: str) -> str:
             for p in parts[3:]:
                 name = _strip_num_prefix(p)
                 name = _strip_attribution(name)
-                name = re.sub(r'\s*\(.*?\)', '', name).strip()
+                name = re.sub(r'(?:(?<!\s)\s++)?\([^()]*\)', '', name).strip()
                 if name and name.lower() not in ('ex', 'savage', 'hard', 'network triggers',
                                                  'extreme', 'attempt at complex mechanics',
                                                  'weaponcounter'):
@@ -197,14 +208,14 @@ def path_to_fight(path: str) -> str:
         elif 'variant' in category or 'criterion' in category:
             for p in reversed(parts[2:]):
                 name = _strip_attribution(_strip_num_prefix(p))
-                name = re.sub(r'\s*[\(\[].*?[\)\]]', '', name).strip()
+                name = re.sub(r'(?:(?<!\s)\s++)?[\(\[][^\(\[\)\]]*[\)\]]', '', name).strip()
                 if name and name.lower() not in ('unsorted', 'variant & criterion'):
                     return name
 
         else:
             for p in parts[2:]:
                 name = _strip_attribution(p)
-                name = re.sub(r'\s*[\(\[].*?[\)\]]', '', name).strip()
+                name = re.sub(r'(?:(?<!\s)\s++)?[\(\[][^\(\[\)\]]*[\)\]]', '', name).strip()
                 n = _normalize_fight_name(_strip_num_prefix(name))
                 if re.match(r'^[PM]\d+[SN]?$', n):
                     return n if n[-1] in ('S','N') else n + 'S'
@@ -213,7 +224,7 @@ def path_to_fight(path: str) -> str:
                         return abbrev
             for p in reversed(parts[2:]):
                 name = _strip_attribution(_strip_num_prefix(p))
-                name = re.sub(r'\s*[\(\[].*?[\)\]]', '', name).strip()
+                name = re.sub(r'(?:(?<!\s)\s++)?[\(\[][^\(\[\)\]]*[\)\]]', '', name).strip()
                 if name:
                     return name
         return ''
@@ -273,7 +284,7 @@ def path_to_fight(path: str) -> str:
         for p in parts[2:]:
             name = _strip_num_prefix(p)
             name = _strip_attribution(name)
-            name = re.sub(r'\s*\(.*?\)', '', name).strip()
+            name = re.sub(r'(?:(?<!\s)\s++)?\([^()]*\)', '', name).strip()
             if name and name.lower() not in ('ex', 'savage', 'hard', 'network triggers',
                                               'extreme', 'attempt at complex mechanics',
                                               'weaponcounter'):
@@ -306,12 +317,12 @@ def path_to_fight(path: str) -> str:
         for p in parts[2:]:
             name = _strip_num_prefix(p)
             if name and 'network' not in name.lower():
-                return re.sub(r'\s*\(Ultimate\)', '', name).strip()
+                return re.sub(r'(?:(?<!\s)\s++)?\(Ultimate\)', '', name).strip()
         return ''
 
     if top == 'Alliance':
         for p in parts[2:]:
-            name = re.sub(r'\s*[\(\[].*?[\)\]]', '', _strip_num_prefix(p)).strip()
+            name = re.sub(r'(?:(?<!\s)\s++)?[\(\[][^\(\[\)\]]*[\)\]]', '', _strip_num_prefix(p)).strip()
             if name:
                 return name
         return ''
@@ -336,14 +347,14 @@ def path_to_fight(path: str) -> str:
     if top == 'Unreal':
         _roles = {'trackers', 'weapon trackers', 'tanks', 'healers', 'ranged', 'melee', 'caster'}
         for p in parts[1:]:
-            name = re.sub(r'\s*[\(\[].*?[\)\]]', '', _strip_num_prefix(p)).strip()
+            name = re.sub(r'(?:(?<!\s)\s++)?[\(\[][^\(\[\)\]]*[\)\]]', '', _strip_num_prefix(p)).strip()
             if name and name.lower() not in _roles:
                 return f'{name} (Unreal)'
         return ''
 
     if top == 'Criterion':
         for p in parts[1:]:
-            name = re.sub(r'\s*[\(\[].*?[\)\]]', '', _strip_num_prefix(p)).strip()
+            name = re.sub(r'(?:(?<!\s)\s++)?[\(\[][^\(\[\)\]]*[\)\]]', '', _strip_num_prefix(p)).strip()
             if name and name.lower() not in ('trash mobs', 'trackers'):
                 return name
         return ''
@@ -357,7 +368,7 @@ def path_to_fight(path: str) -> str:
             for p in parts:
                 if 'Ultimate' in p:
                     name = _strip_num_prefix(p)
-                    return re.sub(r'\s*\(Ultimate\)', '', name).strip()
+                    return re.sub(r'(?:(?<!\s)\s++)?\(Ultimate\)', '', name).strip()
 
         # Default eligible raid tiers to Savage unless normal or story is specified.
         is_savage = any(p.lower() == 'savage' or p.lower().endswith('(savage)') for p in parts)
@@ -365,7 +376,7 @@ def path_to_fight(path: str) -> str:
 
         for p in parts:
             clean = _strip_num_prefix(p)
-            clean_nosav = re.sub(r'\s*\((?:savage|normal)\)', '', clean, flags=re.I).strip()
+            clean_nosav = re.sub(r'(?:(?<!\s)\s++)?\((?:savage|normal)\)', '', clean, flags=re.I).strip()
             for key, abbrev in RAID_ABBREV.items():
                 if key.lower() in clean_nosav.lower():
                     return abbrev + ('N' if (is_normal and not is_savage) else 'S')
@@ -377,7 +388,7 @@ def path_to_fight(path: str) -> str:
                 continue
             name = _strip_num_prefix(p)
             name = _strip_attribution(name)
-            name = re.sub(r'\s*[\(\[].*?[\)\]]', '', name).strip()
+            name = re.sub(r'(?:(?<!\s)\s++)?[\(\[][^\(\[\)\]]*[\)\]]', '', name).strip()
             if name:
                 return name
 
@@ -706,7 +717,8 @@ def extract_tts(trigger_elem) -> str | None:
     except ValueError:
         return None
     text = action.get('UseTTSTextExpression', '').strip()
-    return text if text and '{' not in text and not text.startswith('_') else None
+    return (text if text and '{' not in text and '⏎' not in text
+            and not re.search(r'\$\d+', text) and not text.startswith('_') else None)
 
 
 _SKIP_PATH_RE = re.compile(r'(?i)(?:^|[/ ])(debug|regression|log ?lines?|hello ?world|sandbox|settings)(?:$|[/ ])')
@@ -793,7 +805,7 @@ def convert_xml(xml_path: Path, zone_map: dict[str, str], *,
             if n:
                 key = f'{key}\n{n}'
                 suffixed += 1
-            results.append({
+            row = {
                 'id':            str(uuid.uuid5(_ID_NS, key)),
                 'name':          f'{base_name} [{ability_id}]' if multi else base_name,
                 'fight':         fight,
@@ -804,7 +816,10 @@ def convert_xml(xml_path: Path, zone_map: dict[str, str], *,
                 'tts_text':      tts,
                 'cooldown_s':    5.0,
                 'enabled':       False,
-            })
+            }
+            if log_type in ('26', '30'):
+                row['status_scope'] = 'any'
+            results.append(row)
 
     if suffixed:
         print(f"  suffixed {suffixed} repeated-key row id(s): {xml_path.name}", file=sys.stderr)

@@ -309,7 +309,7 @@ class VoiceTabMixin:
         self._alert_sound_combo.setCurrentIndex(idx if idx >= 0 else 0)
         self._alert_sound_combo.blockSignals(False)
 
-    def _on_triggevent_tts(self, text: str, gen: "int | None" = None) -> None:
+    def _on_triggevent_tts(self, text: str, gen: "int | None" = None, validity=None) -> None:
         from nyaatriggers.diagnostics import record
         if ac._stale_gen(getattr(self, "_triggevent", None), gen):
             record("ui_callout", gen=gen, channel="speech", result="stale")
@@ -318,14 +318,18 @@ class VoiceTabMixin:
             record("ui_callout", gen=gen, channel="speech",
                    result="disabled" if not self._triggevent_mode else "disconnected")
             return
-        self._triggevent_speak(text)
+        options = {"validity": validity} if validity is not None else {}
+        self._triggevent_speak(text, **options)
 
-    def _on_triggernometry_tts(self, text: str, gen: "int | None" = None) -> None:
+    def _on_triggernometry_tts(self, text: str, gen: "int | None" = None, validity=None) -> None:
         if ac._stale_gen(getattr(self, "_triggernometry", None), gen):
             return
         if not self._triggernometry_mode or not self._connected:
             return
-        self._triggernometry_speak(text)
+        if validity is not None and validity.cancelled.is_set():
+            return
+        options = {"validity": validity} if validity is not None else {}
+        self._triggernometry_speak(text, **options)
 
     def _on_triggernometry_sound(self, file: str, volume: int,
                                  gen: "int | None" = None) -> None:
@@ -384,6 +388,10 @@ class VoiceTabMixin:
                 + ("\n\n" + status[8:] if status.startswith("no-deps:") and status[8:] else ""))
 
     def _on_venv_changed(self) -> None:
+        if (getattr(self, "_exit_teardown_started", False)
+                or getattr(self, "_windows_handoff_committed", False)
+                or getattr(self, "_triggevent_stopping", False)):
+            return
         path = self._venv_edit.text().strip()
         try:
             resolve_voice_venv(path)

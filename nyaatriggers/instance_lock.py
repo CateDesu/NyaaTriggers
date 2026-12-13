@@ -1,20 +1,83 @@
 """Keep programs sharing one data folder from overwriting each other's settings."""
 
+import ctypes
+from ctypes import wintypes
 import errno
 import os
 from pathlib import Path
+import sys
 import time
-from uuid import NAMESPACE_URL, uuid5
+from uuid import NAMESPACE_URL, UUID, uuid5
 
 if os.name == "nt":
-    import ctypes
-    from ctypes import wintypes
     import msvcrt
 
     _lock_file = ctypes.WinDLL("kernel32", use_last_error=True).LockFile
     _lock_file.argtypes = (wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD,
                           wintypes.DWORD, wintypes.DWORD)
     _lock_file.restype = wintypes.BOOL
+
+
+def _windows_local_app_data() -> Path:
+    # Qt selects the shell folder using the process integrity level.
+    advapi = ctypes.WinDLL("advapi32", use_last_error=True)
+    advapi.GetTokenInformation.argtypes = (
+        wintypes.HANDLE, ctypes.c_uint, ctypes.c_void_p,
+        wintypes.DWORD, ctypes.POINTER(wintypes.DWORD),
+    )
+    advapi.GetTokenInformation.restype = wintypes.BOOL
+    advapi.GetSidSubAuthorityCount.argtypes = (ctypes.c_void_p,)
+    advapi.GetSidSubAuthorityCount.restype = ctypes.POINTER(ctypes.c_ubyte)
+    advapi.GetSidSubAuthority.argtypes = (ctypes.c_void_p, wintypes.DWORD)
+    advapi.GetSidSubAuthority.restype = ctypes.POINTER(wintypes.DWORD)
+
+    shell = ctypes.WinDLL("shell32", use_last_error=True)
+    shell.SHGetKnownFolderPath.argtypes = (
+        ctypes.c_char_p, wintypes.DWORD, wintypes.HANDLE,
+        ctypes.POINTER(ctypes.c_void_p),
+    )
+    shell.SHGetKnownFolderPath.restype = ctypes.c_long
+
+    ole = ctypes.WinDLL("ole32", use_last_error=True)
+    ole.CoTaskMemFree.argtypes = (ctypes.c_void_p,)
+    ole.CoTaskMemFree.restype = None
+
+    token = wintypes.HANDLE(-4)  # GetCurrentProcessToken pseudo handle
+    integrity_level = 25  # TokenIntegrityLevel
+    size = wintypes.DWORD()
+    advapi.GetTokenInformation(token, integrity_level, None, 0, ctypes.byref(size))
+    folder = UUID("F1B32785-6FBA-4FCF-9D55-7B8E7F157091")  # LocalAppData
+    if size.value:
+        label = ctypes.create_string_buffer(size.value)
+        if advapi.GetTokenInformation(token, integrity_level, label, size, ctypes.byref(size)):
+            sid = ctypes.c_void_p.from_buffer(label)
+            if sid.value:
+                count_ptr = advapi.GetSidSubAuthorityCount(sid)
+                if count_ptr and count_ptr[0]:
+                    rid_ptr = advapi.GetSidSubAuthority(sid, count_ptr[0] - 1)
+                    if rid_ptr and rid_ptr[0] < 0x2000:
+                        folder = UUID("A520A1A4-1780-4FF6-BD18-167343C5AF16")  # LocalAppDataLow
+
+    path = ctypes.c_void_p()
+    try:
+        result = shell.SHGetKnownFolderPath(
+            folder.bytes_le, 0x4000, None, ctypes.byref(path))
+        value = ctypes.wstring_at(path.value) if result == 0 and path.value else ""
+        if result != 0 or not value:
+            raise OSError("The local application data folder is unavailable")
+        return Path(value)
+    finally:
+        if path.value:
+            ole.CoTaskMemFree(path)
+
+
+def instance_cache_root() -> Path:
+    if os.name == "nt":
+        return _windows_local_app_data() / "cache"
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Caches"
+    cache = Path(os.environ.get("XDG_CACHE_HOME", ""))
+    return cache if cache.is_absolute() else Path.home() / ".cache"
 
 
 def _try_lock(fd):
@@ -36,8 +99,10 @@ def _try_lock(fd):
 
 
 class InstanceLock:
-    def __init__(self, directory, cache):
+    def __init__(self, directory, cache=None):
         identity = os.path.normcase(str(Path(directory).resolve()))
+        if cache is None:
+            cache = instance_cache_root()
         self.path = Path(cache) / "NyaaTriggers" / "instances" / (
             uuid5(NAMESPACE_URL, identity).hex + ".lock")
         self._fd = None

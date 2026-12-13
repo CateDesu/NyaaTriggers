@@ -2,7 +2,8 @@
 import glob
 import os
 
-_KEEP = {"test_regressions.py", "test_updater_windows.py", "test_download_deadline.py"}
+_KEEP = {"test_regressions.py", "test_local_trigger_data.py", "test_callout_review_fixes.py",
+         "test_review_boundaries.py", "test_engine_contracts.py", "test_connection_recovery.py"}
 
 collect_ignore = [
     os.path.basename(p)

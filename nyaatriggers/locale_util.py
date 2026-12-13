@@ -15,7 +15,7 @@ _active_locale: str = DEFAULT_LOCALE
 
 # Cache missing or invalid catalogs too so lookups do not repeatedly read disk.
 _catalogs: dict[str, dict[str, str]] = {}
-_qt_translator = None
+_qt_translators = []
 
 
 
@@ -59,7 +59,6 @@ def set_locale(loc: str) -> None:
 
 
 def _install_qt_translation() -> None:
-    global _qt_translator
     try:
         from PyQt6.QtCore import QCoreApplication, QLibraryInfo, QTranslator
     except ImportError:
@@ -67,16 +66,16 @@ def _install_qt_translation() -> None:
     app = QCoreApplication.instance()
     if app is None:
         return
-    if _qt_translator is not None:
-        app.removeTranslator(_qt_translator)
-        _qt_translator = None
+    for translator in _qt_translators:
+        app.removeTranslator(translator)
+    _qt_translators.clear()
     if _active_locale == "ja":
-        translator = QTranslator(app)
-        if (translator.load(str(_LANG_DIR / "qtbase_ja.qm"))
-                or translator.load("qtbase_ja", QLibraryInfo.path(
-                    QLibraryInfo.LibraryPath.TranslationsPath))):
-            app.installTranslator(translator)
-            _qt_translator = translator
+        qt_dir = QLibraryInfo.path(QLibraryInfo.LibraryPath.TranslationsPath)
+        for name in ("qtbase_ja", "qtwebsockets_ja"):
+            translator = QTranslator()
+            if translator.load(str(_LANG_DIR / f"{name}.qm")) or translator.load(name, qt_dir):
+                app.installTranslator(translator)
+                _qt_translators.append(translator)
 
 
 def active_locale() -> str:

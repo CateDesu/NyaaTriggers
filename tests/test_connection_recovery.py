@@ -31,9 +31,10 @@ def wait_for(predicate, timeout=4):
 
 
 class FeedPeer:
-    def __init__(self, reply=True, pong_prefix=b""):
+    def __init__(self, reply=True, pong_prefix=b"", hang_close=False):
         self.reply = reply
         self.pong_prefix = pong_prefix
+        self.hang_close = hang_close
         self.messages = []
         self.pings = []
         self.connections = 0
@@ -99,6 +100,10 @@ class FeedPeer:
             mask = self.read(conn, 4) if head[1] & 128 else b"\0" * 4
             payload = bytes(v ^ mask[i % 4] for i, v in enumerate(self.read(conn, length)))
             if opcode == 8:
+                if self.hang_close:
+                    while not self.stop.is_set():
+                        time.sleep(0.05)
+                    return
                 conn.sendall(bytes((0x88, len(payload))) + payload)
                 return
             if opcode == 9:
@@ -276,6 +281,72 @@ class ConnectionRecoveryTests(unittest.TestCase):
             self.assertEqual(new_peer.connections, 1)
             self.assertNotIn((False, "Connection timed out"), status)
             self.assertEqual(new_peer.errors, [])
+
+    def test_retarget_over_unresponsive_peer_recovers_on_close_timeout_and_retry(self):
+        for immediate_retry in (False, True):
+            with self.subTest(immediate_retry=immediate_retry), \
+                 patch.object(ws_client, "_CLOSE_TIMEOUT_MS", 120):
+                hung = FeedPeer(reply=False, hang_close=True)
+                good = FeedPeer(reply=True)
+                client = ws_client.WSClient()
+                self.addCleanup(client.disconnect_from)
+                self.addCleanup(hung.close)
+                self.addCleanup(good.close)
+                client.connect_to(hung.url)
+                self.assertTrue(wait_for(lambda: hung.connections == 1 and bool(hung.messages)))
+                client.connect_to(good.url)
+                if immediate_retry:
+                    client.connect_to(good.url)
+                self.assertTrue(wait_for(lambda: good.connections == 1 and bool(good.messages)))
+                self.assertTrue(client._heartbeat_timer.isActive())
+
+    def test_stalled_handshake_backoff_doubles_once_and_empty_url_disconnects_cleanly(self):
+        srv = socket.socket()
+        srv.bind(("127.0.0.1", 0))
+        srv.listen()
+        self.addCleanup(srv.close)
+        client = ws_client.WSClient()
+        self.addCleanup(client.disconnect_from)
+        client.connect_to(f"ws://127.0.0.1:{srv.getsockname()[1]}/ws")
+        QTest.qWait(30)
+        intervals = [client._reconnect_timer.interval()]
+        for _ in range(2):
+            client._reconnect_timer.stop()
+            client._open()
+            QTest.qWait(30)
+            intervals.append(client._reconnect_timer.interval())
+        self.assertEqual(intervals, [5000, 10000, 20000])
+
+        hung = FeedPeer(reply=False, hang_close=True)
+        self.addCleanup(hung.close)
+        client.connect_to(hung.url)
+        self.assertTrue(wait_for(lambda: hung.connections == 1 and bool(hung.messages)))
+        client.connect_to("")
+        self.assertFalse(client._auto_reconnect)
+        self.assertFalse(client._reconnect_timer.isActive())
+        self.assertFalse(client._heartbeat_timer.isActive())
+        self.assertEqual(client._ws.state(), ws_client.QAbstractSocket.SocketState.UnconnectedState)
+
+        statuses = []
+        client.status_changed.connect(lambda ok, msg: statuses.append((ok, msg)))
+        client.connect_to(hung.url)
+        self.assertTrue(wait_for(lambda: hung.connections == 2 and bool(hung.messages)))
+        statuses.clear()
+        client.connect_to("http://127.0.0.1:10501/ws")
+        self.assertEqual(client._url, "")
+        self.assertFalse(client._auto_reconnect)
+        self.assertFalse(client._reconnect_timer.isActive())
+        self.assertFalse(client._heartbeat_timer.isActive())
+        self.assertEqual(client._ws.state(), ws_client.QAbstractSocket.SocketState.UnconnectedState)
+        self.assertEqual(statuses[-1], (False, "Connect URL must start with ws:// or wss://"))
+
+        aborted = []
+        client._url = "ws://127.0.0.1:10501/ws"
+        with patch.object(client._ws, "state", return_value=ws_client.QAbstractSocket.SocketState.HostLookupState), \
+             patch.object(client._ws, "abort", side_effect=lambda: aborted.append(1)), \
+             patch.object(client._ws, "open"):
+            client._open()
+        self.assertEqual(aborted, [1])
 
 
 if __name__ == "__main__":

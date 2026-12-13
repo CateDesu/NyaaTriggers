@@ -288,7 +288,7 @@ The meter updates every second from the combat log. It shows per-player DPS, dam
 
 - **Reset display after** pauses the display after no damage and starts a new segment when damage resumes. Options range from 15 seconds to 10 minutes, defaulting to 2 minutes. Recorded pulls include all downtime.
 - Finished pulls stay visible until the next starts. **Recent pulls** lists this run's attempts newest first. Select one to review it, then use **<- Back to live** or wait for the next pull.
-- Every encounter automatically saves one JSONL record per pull in `dps_logs/`. Logs roll over after 25 pulls of one fight or 5 distinct fights. The newest five completed logs and the active log are retained.
+- Every encounter automatically saves one JSONL record per pull in `dps_logs/`. Logs roll over after 25 pulls of one fight or 5 distinct fights. The newest five completed logs and the active log are retained. Closing or restarting waits for pending DPS saves. If a Windows update is cancelled while saving, retry the install after saving finishes.
 - The companion overlay receives live DPS once a second for up to 24 players. Its settings control appearance and whether the last encounter remains visible.
 
 **Settings - FFLogs** can show your best recorded rDPS after a fight using your personal API client details, server, and region. **IINACT Logs** opens the raw logs for an FFLogs uploader. DPS summaries are separate files.
@@ -511,6 +511,8 @@ The optional startup check and **Settings - Program - Check for Updates** look f
 | Source copy without Git | **Download** opens the releases page for manual installation. |
 | Linux `.tar.gz` | Replace program files in place and restart, preserving settings, local triggers, and timelines. |
 | Windows `.zip` | A staged copy replaces files after exit, with a backup and automatic rollback if startup fails. |
+
+If the updater reports a pending Windows repair, or NyaaTriggers will not start after an interrupted Windows update, close NyaaTriggers and run **Recover NyaaTriggers.cmd** in the install folder. It uses the retained staged copy to restore the previous executable and runtime together. Repair can be repeated if interrupted. Keep `RECOVER.txt`, staging and backups until repair finishes.
 
 Git clones and source copies are notified of each rolling release. Installing, choosing Download, or dismissing a banner snoozes that release until a newer one appears.
 

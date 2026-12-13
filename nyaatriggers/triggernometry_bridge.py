@@ -22,6 +22,7 @@ from PyQt6.QtCore import QObject, QUrl, pyqtSignal
 
 from nyaatriggers import proc_env
 from nyaatriggers.drop_log import log_drop, open_private_log, rotate_one_generation
+from nyaatriggers.tts import SpeechToken
 from nyaatriggers.trigger_engine import apply_replacements
 from nyaatriggers.triggernometry_telesto import TriggernometryTelesto
 from nyaatriggers.telesto_client import DEFAULT_URI as DEFAULT_TELESTO_URI
@@ -196,9 +197,10 @@ def is_available() -> bool:
 
 class TriggernometryBridge(QObject):
 
-    # Final int arguments tag the generation so UI slots can reject stale output.
+    # Generation numbers let UI slots reject stale output.
     callout   = pyqtSignal(str, str, int)   # text, severity in {info, alert, alarm}
     tts       = pyqtSignal(str, int)
+    playback  = pyqtSignal(str, int, object)  # text, generation, optional SpeechToken
     sound     = pyqtSignal(str, int, int)   # path, volume 0-100
     status    = pyqtSignal(bool, str, int)  # active, message
     inventory = pyqtSignal(str, int)   # editable speech JSON
@@ -222,6 +224,7 @@ class TriggernometryBridge(QObject):
         self._overflow_gen = -1
         self._replacements: list = []
         self._disabled: frozenset = frozenset()
+        self._speech_tokens: dict[str, SpeechToken] = {}
         self._state_lock = threading.Lock()
 
     @staticmethod
@@ -248,12 +251,18 @@ class TriggernometryBridge(QObject):
 
     def configure_telesto(self, uri=DEFAULT_TELESTO_URI, commands_enabled=False) -> bool:
         uri = uri if isinstance(uri, str) and uri else DEFAULT_TELESTO_URI
-        changed = uri != self._telesto_uri
+        relay = self._telesto
+        changed = uri != getattr(relay, "uri", self._telesto_uri)
         self._telesto_uri = uri
         self._telesto_commands = bool(commands_enabled)
-        if self._telesto:
-            self._telesto.configure(self._telesto_commands)
+        if relay is not None:
+            # A mid-combat restart is deferred. Retire commands to the previous endpoint now.
+            relay.configure(self._telesto_commands and not changed)
         return changed
+
+    def telesto_restart_pending(self) -> bool:
+        relay = self._telesto
+        return relay is not None and relay.uri != self._telesto_uri
 
     def _feed_endpoint(self, body: str, gen: int) -> None:
         with self._state_lock:
@@ -261,8 +270,19 @@ class TriggernometryBridge(QObject):
                 self._enqueue({"t": "endpoint", "body": body})
 
     def set_disabled(self, ids) -> None:
-        self._disabled = frozenset(str(x) for x in (ids or ()))
-        self._send_command({"t": "set_disabled", "ids": sorted(self._disabled)})
+        disabled = frozenset(str(x) for x in (ids or ()))
+        with self._state_lock:
+            for cid in disabled - self._disabled:
+                token = self._speech_tokens.pop(cid, None)
+                if token is not None:
+                    token.cancel()
+            self._disabled = disabled
+        self._send_command({"t": "set_disabled", "ids": sorted(disabled)})
+
+    def _retire_speech(self) -> None:
+        for token in self._speech_tokens.values():
+            token.cancel()
+        self._speech_tokens.clear()
 
     def set_callout(self, cid: str, tts: "str | None" = None,
                     text: "str | None" = None, enable: "bool | None" = None) -> None:
@@ -294,7 +314,7 @@ class TriggernometryBridge(QObject):
 
     @staticmethod
     def _launch_cmd(exe: Path, packs: list[str]) -> "list[str]":
-        """POSIX needs Xvfb for WinForms controls and Mono. Windows runs the host directly."""
+        """Run the host directly on Windows or under Mono with optional Xvfb on POSIX."""
         cfg = str(_rundata_dir())
         argv = [str(exe), cfg, "--serve", "--"] + packs
         if os.name == "nt":
@@ -328,7 +348,8 @@ class TriggernometryBridge(QObject):
             prepared = prepared_packs(packs, on_error=lambda path, exc: _log(f"Pack skipped {path}: {exc}"))
             if packs and not prepared:
                 raise ValueError("No Triggernometry packs could be prepared")
-            runtime_packs = tempfile.TemporaryDirectory(prefix="nyaa-tn-packs-")
+            runtime_packs = tempfile.TemporaryDirectory(
+                prefix="nyaa-tn-packs-", ignore_cleanup_errors=True)
             runtime_paths = []
             for index, (_path, raw) in enumerate(prepared):
                 path = Path(runtime_packs.name) / f"{index}.xml"
@@ -393,10 +414,42 @@ class TriggernometryBridge(QObject):
         self._reader = threading.Thread(target=self._read_loop, args=(proc, wq, gen), daemon=True, name="tn-reader")
         self._errpump = threading.Thread(target=self._err_loop, args=(proc,), daemon=True, name="tn-stderr")
         self._writer = threading.Thread(target=self._write_loop, args=(proc, wq), daemon=True, name="tn-writer")
-        self._reader.start()
-        self._errpump.start()
-        self._writer.start()
-        # Replay disabled IDs because offline commands were discarded and callouts carry no IDs.
+        try:
+            self._reader.start()
+            self._errpump.start()
+            self._writer.start()
+        except RuntimeError as exc:
+            with self._state_lock:
+                self._active = False
+                self._retire_speech()
+                self._gen += 1
+                gen = self._gen
+                self._proc = None
+                self._retired_procs[id(proc)] = proc
+                self._telesto = None
+                self._retired_telesto.append(relay)
+            # Unstarted pumps cannot release their pipes during teardown.
+            for worker, stream in ((self._reader, proc.stdout), (self._errpump, proc.stderr),
+                                   (self._writer, proc.stdin)):
+                if worker.ident is None and stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+            self._close_telesto(relay)
+            try:
+                wq.put_nowait(_STOP)
+            except queue.Full:
+                pass
+            self._signal_group(proc, graceful=True)
+            try:
+                threading.Thread(target=self._reap_retired, args=(proc,), daemon=True, name="tn-reap").start()
+            except RuntimeError:
+                self._reap_retired(proc)
+            _log(f"worker launch failed: {exc!r}")
+            self.status.emit(False, f"Failed to launch sidecar: {exc}", gen)
+            return
+        # Replay disabled IDs to the new host.
         self._send_command({"t": "set_disabled", "ids": sorted(self._disabled)})
         self.status.emit(True, "Starting Triggernometry engine...", gen)
 
@@ -404,8 +457,8 @@ class TriggernometryBridge(QObject):
         with self._state_lock:
             idle = not self._active and self._proc is None
             self._active = False
-            if not idle:
-                self._gen += 1
+            self._retire_speech()
+            self._gen += 1
             gen = self._gen
             proc, self._proc = self._proc, None
             if proc is not None:
@@ -418,6 +471,7 @@ class TriggernometryBridge(QObject):
             if wait:
                 self._close_telesto(None, wait=True)
                 self._wait_retired()
+            self.status.emit(False, "Off", gen)
             return
         self._close_telesto(relay, wait=wait)
         try:
@@ -432,7 +486,10 @@ class TriggernometryBridge(QObject):
             # Signal the group now because the parent may exit before the background reaper.
             self._signal_group(proc, graceful=True)
             if not wait:
-                threading.Thread(target=self._reap_retired, args=(proc,), daemon=True, name="tn-reap").start()
+                try:
+                    threading.Thread(target=self._reap_retired, args=(proc,), daemon=True, name="tn-reap").start()
+                except RuntimeError:
+                    self._reap_retired(proc)
         if wait:
             self._wait_retired()
         self.status.emit(False, "Off", gen)
@@ -553,6 +610,7 @@ class TriggernometryBridge(QObject):
                 relay = None
                 if was_current:
                     self._active = False
+                    self._retire_speech()
                     self._retired_procs[id(proc)] = proc
                     self._proc = None
                     relay, self._telesto = self._telesto, None
@@ -612,6 +670,16 @@ class TriggernometryBridge(QObject):
             if text:
                 self.callout.emit(text, sev, gen)
             if tts:
+                validity = None
+                cid = msg.get("id")
+                if isinstance(cid, str) and cid:
+                    with self._state_lock:
+                        if not self._gen_live(gen) or cid in self._disabled:
+                            return
+                        validity = self._speech_tokens.get(cid)
+                        if validity is None:
+                            validity = self._speech_tokens[cid] = SpeechToken()
+                self.playback.emit(tts, gen, validity)
                 self.tts.emit(tts, gen)
         elif kind == "sound":
             f = msg.get("file") or ""

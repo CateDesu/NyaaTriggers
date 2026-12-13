@@ -106,12 +106,17 @@ def read_record(path):
     return data
 
 
-def write_record(directory, data):
-    directory = Path(directory)
-    destination = directory / (record_id(data.get("id")) + ".json")
+def record_bytes(data):
     raw = json.dumps(data, ensure_ascii=False, allow_nan=False, indent=2).encode("utf-8")
     if len(raw) > MAX_BYTES:
         raise ValueError("Record is too large")
+    return raw
+
+
+def write_record(directory, data):
+    directory = Path(directory)
+    destination = directory / (record_id(data.get("id")) + ".json")
+    raw = record_bytes(data)
     directory.mkdir(parents=True, exist_ok=True)
     fd, temporary = tempfile.mkstemp(dir=directory, prefix=".record-", suffix=".tmp")
     try:

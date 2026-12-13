@@ -1,3 +1,4 @@
+from collections import deque
 from datetime import datetime
 from pathlib import Path
 import math
@@ -37,6 +38,7 @@ class DpsTabMixin:
         self._dps_live_active: bool = False
         self._dps_overlay_live = False
         self._dps_write_threads: list[threading.Thread] = []
+        self._dps_save_errors: deque[str] = deque(maxlen=3)
 
     def _dps_dir(self) -> Path:
         return ac._DATA_DIR / "dps_logs"
@@ -175,7 +177,8 @@ class DpsTabMixin:
         if title:
             self._fflogs_last_title = title
         self._write_dps_snapshot(snapshot)
-        self._maybe_fetch_fflogs(title)
+        if not getattr(self, "_shutting_down_meter", False):
+            self._maybe_fetch_fflogs(title)
         self._clear_callout_dedup()
         # Reset cooldowns because status effect IDs remain the same across pulls.
         for t in self._triggers:
@@ -225,25 +228,39 @@ class DpsTabMixin:
                 "combatants": combatants,
             }
         except (OSError, ValueError, TypeError) as exc:
-            ac.log_drop("dps-snapshot", f"write failed: {exc!r}")
+            self._record_dps_save_error(exc)
             return
         # Track background writers so quitting can wait for pending saves.
         log_dir = str(self._dps_dir())
 
         def work() -> None:
             try:
-                dps_store.write_pull(log_dir, data)
+                try:
+                    dps_store.write_pull(log_dir, data)
+                except PermissionError:
+                    dps_store.write_pull(log_dir, data)
             except (OSError, ValueError, TypeError) as exc:
-                ac.log_drop("dps-snapshot", f"write failed: {exc!r}")
+                self._record_dps_save_error(exc)
 
         self._dps_write_threads = [t for t in self._dps_write_threads if t.is_alive()]
         worker = threading.Thread(target=work, daemon=True)
         try:
             worker.start()
         except RuntimeError as exc:
-            ac.log_drop("dps-snapshot", f"writer could not start: {exc!r}")
+            self._record_dps_save_error(exc)
             return
         self._dps_write_threads.append(worker)
+
+    def _record_dps_save_error(self, error: Exception) -> None:
+        self._dps_save_errors.append(str(error) or type(error).__name__)
+        ac.log_drop("dps-snapshot", f"write failed: {error!r}")
+
+    def _report_dps_save_errors(self) -> None:
+        errors = getattr(self, "_dps_save_errors", None)
+        if errors:
+            message = _("Could not confirm that all DPS pulls were saved.\n{error}").format(error="\n".join(errors))
+            errors.clear()
+            ac.exit_warning(self, _("DPS"), message)
 
     def _fflogs_configured(self) -> bool:
         return bool(self._settings.get("fflogs_client_id")
@@ -379,6 +396,10 @@ class DpsTabMixin:
         layout.addLayout(srv_row)
 
     def _on_fflogs_credentials_changed(self) -> None:
+        if (getattr(self, "_exit_teardown_started", False)
+                or getattr(self, "_windows_handoff_committed", False)
+                or getattr(self, "_triggevent_stopping", False)):
+            return
         region_raw = self._fflogs_region_edit.text().strip()
         region = region_raw.upper()
         if region != region_raw:
@@ -404,14 +425,33 @@ class DpsTabMixin:
         self._save_settings()
         self._update_fflogs_visibility()
 
-    def _finalize_live_encounter(self) -> None:
-        finish_activity = getattr(self, "_finish_activity", None)
-        if finish_activity is not None:
-            finish_activity()
+    def _finalize_live_encounter(self, timeout: float = 5.0, *,
+                                 finish_activity: bool = True,
+                                 close_activity: bool = True) -> bool:
+        if finish_activity:
+            if close_activity:
+                finish_activity_fn = getattr(self, "_finish_activity", None)
+                if finish_activity_fn is not None:
+                    finish_activity_fn()
+            else:
+                prog_tab = getattr(self, "_prog_tab", None)
+                if prog_tab is not None:
+                    prog_tab.flush(retry_pending=False)
+                sessions = getattr(self, "_prog_sessions", None)
+                if sessions is not None:
+                    sessions.end(self._dps_meter.full_snapshot(), "program-closed")
         if self._dps_meter.current is not None:
-            self._dps_meter.finalize("program-closed")
+            self._shutting_down_meter = True
+            try:
+                self._dps_meter.finalize("program-closed")
+            finally:
+                self._shutting_down_meter = False
+        return self._wait_for_dps_writes(timeout)
+
+    def _wait_for_dps_writes(self, timeout: float = 0.0) -> bool:
         # Use one deadline for all writers to bound quit time.
-        deadline = time.monotonic() + 5.0
+        deadline = time.monotonic() + timeout
         for worker in self._dps_write_threads:
             worker.join(timeout=max(0.0, deadline - time.monotonic()))
         self._dps_write_threads = [t for t in self._dps_write_threads if t.is_alive()]
+        return not self._dps_write_threads

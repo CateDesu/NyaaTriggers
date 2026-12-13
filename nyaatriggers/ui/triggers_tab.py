@@ -245,6 +245,11 @@ class TriggersTabMixin:
             old = prev.get(t.id)
             if old is not None and old.to_dict() == t.to_dict():
                 merged[i] = old
+        new_by_id = {t.id: t for t in merged}
+        self._cancel_local_speech(
+            ident for ident in list(getattr(self, "_local_speech_tokens", ()))
+            if new_by_id.get(ident) is not prev.get(ident)
+        )
         self._triggers = merged
 
         self._folders = []
@@ -665,6 +670,7 @@ class TriggersTabMixin:
         # Respect moves and reloads made while confirmation was open.
         to_remove, victims = _members()
         victim_ids = {t.id for t in victims}
+        self._cancel_local_speech(victim_ids)
         self._folders = [f for f in self._folders if f["id"] not in to_remove]
         self._triggers = [t for t in self._triggers if t.id not in victim_ids]
         self._local_ids -= victim_ids
@@ -1000,6 +1006,8 @@ class TriggersTabMixin:
                 ac.QMessageBox.warning(self, _("Edit Trigger"), _(
                     "This callout changed outside the editor. Reopen it before saving."))
                 return
+            if updated.to_dict() != original:
+                self._cancel_local_speech((updated.id,))
             self._triggers[idx] = updated
             self._local_ids.add(updated.id)
             self._refresh_table()
@@ -1027,6 +1035,8 @@ class TriggersTabMixin:
                 ac.QMessageBox.warning(self, _("Edit Trigger"), _(
                     "This callout changed outside the editor. Reopen it before saving."))
                 return
+            if updated.to_dict() != original:
+                self._cancel_local_speech((updated.id,))
             self._triggers[idx] = updated
             self._local_ids.add(updated.id)
             self._refresh_table()
@@ -1067,6 +1077,7 @@ class TriggersTabMixin:
                 return
             if t.id in self._official_ids:
                 self._deleted_ids.add(t.id)
+            self._cancel_local_speech((t.id,))
             self._local_ids.discard(t.id)
             self._triggers.pop(idx)
             self._refresh_table()
@@ -1156,6 +1167,8 @@ class TriggersTabMixin:
         idx = next((i for i, x in enumerate(self._triggers) if x.id == t.id), -1)
         if idx < 0:
             return
+        if self._triggers[idx].to_dict() != original.to_dict():
+            self._cancel_local_speech((t.id,))
         self._triggers[idx] = Trigger.from_dict(original.to_dict())
         self._local_ids.discard(t.id)
         self._refresh_table()
@@ -1184,10 +1197,10 @@ class TriggersTabMixin:
         self._settings["global_local_on"] = False
         self._settings["global_tv_on"] = False
         self._settings["global_tn_on"] = False
+        self._cancel_timeline_speech()
         if not getattr(self, "_cactbot_mode", False):
             self._pending_timeline_events = []
             self._timeline.reset()
-            self._clear_callout_dedup()
         self._push_timeline_to_plugin()
         for src in engine_srcs:
             self._apply_engine_disabled(src)
@@ -1207,42 +1220,47 @@ class TriggersTabMixin:
         key = self._callout_dedup_key(text)
         now = time.monotonic()
         self._callout_claimed[key] = now + _CALLOUT_CLAIM_S
-        self._guest_claim_sev.pop(key, None)
+        self._guest_claims.pop(key, None)
         pending = self._pending_guests.pop(key, None)
         if pending is not None:
-            timer, _sev = pending
+            timer, _sev, _timeline_only = pending
             timer.stop()
             timer.deleteLater()
         if len(self._callout_claimed) > 64:
             for k in [k for k, v in self._callout_claimed.items() if v <= now]:
                 del self._callout_claimed[k]
-                self._guest_claim_sev.pop(k, None)
+                self._guest_claims.pop(k, None)
 
-    def _emit_guest_callout(self, text: str, severity: str = "info") -> None:
+    def _emit_guest_callout(self, text: str, severity: str = "info", *, timeline: bool = False) -> None:
         """Local calls take precedence. Matching guests share their highest severity."""
-        if not text:
+        if not text or getattr(self, "_triggevent_stopping", False):
             return
         loc = self._localize_text(text)
         key = self._callout_dedup_key(loc)
         now = time.monotonic()
         if self._callout_claimed.get(key, 0.0) > now:
-            # A stronger guest can upgrade the alert severity without repeating speech.
-            prev = self._guest_claim_sev.get(key)
-            if (prev is not None
-                    and _GUEST_SEVERITY_RANK.get(severity, 0)
-                    > _GUEST_SEVERITY_RANK.get(prev, 0)):
-                self._guest_claim_sev[key] = severity
+            claim = self._guest_claims.get(key)
+            if claim is None:
+                return
+            prev, token = claim
+            if token is not None and not timeline:
+                # A matching guest shares the queued cue even if Local turns off.
+                self._timeline_speech_tokens.discard(token)
+                token = None
+            stronger = _GUEST_SEVERITY_RANK.get(severity, 0) > _GUEST_SEVERITY_RANK.get(prev, 0)
+            self._guest_claims[key] = (severity if stronger else prev, token)
+            if stronger:
                 self._emit_alert(loc, severity)
             return
         pending = self._pending_guests.get(key)
         if pending is not None:
-            timer, prev = pending
-            if (_GUEST_SEVERITY_RANK.get(severity, 0)
-                    > _GUEST_SEVERITY_RANK.get(prev, 0)):
-                self._pending_guests[key] = (timer, severity)
+            timer, prev, timeline_only = pending
+            if _GUEST_SEVERITY_RANK.get(severity, 0) <= _GUEST_SEVERITY_RANK.get(prev, 0):
+                severity = prev
+            self._pending_guests[key] = (timer, severity, timeline_only and timeline)
             return
         if not self._triggers_enabled:
-            self._flush_guest(loc, severity, key)
+            self._flush_guest(loc, severity, key, timeline)
             return
         # Defer guests for local claims and read severity at firing to include upgrades.
         timer = QTimer(self)
@@ -1250,11 +1268,31 @@ class TriggersTabMixin:
         timer.timeout.connect(
             lambda _loc=loc, _key=key, _t=timer:
                 self._flush_guest_deferred(_loc, _key, _t))
-        self._pending_guests[key] = (timer, severity)
+        self._pending_guests[key] = (timer, severity, timeline)
         timer.start(_GUEST_CALLOUT_DEFER_MS)
 
+    def _cancel_timeline_speech(self) -> None:
+        tokens = getattr(self, "_timeline_speech_tokens", None)
+        if tokens is not None:
+            for token in list(tokens):
+                token.cancel()
+            tokens.clear()
+        pending = getattr(self, "_pending_guests", {})
+        for key, (timer, _severity, timeline_only) in list(pending.items()):
+            if timeline_only:
+                del pending[key]
+                timer.stop()
+                timer.deleteLater()
+        claims = getattr(self, "_callout_claimed", {})
+        guests = getattr(self, "_guest_claims", {})
+        for key in list(claims):
+            guest = guests.get(key)
+            if guest is None or guest[1] is not None:
+                del claims[key]
+                guests.pop(key, None)
+
     def _clear_callout_dedup(self) -> None:
-        for timer, _sev in list(self._pending_guests.values()):
+        for timer, _sev, _timeline_only in list(self._pending_guests.values()):
             try:
                 timer.stop()
                 timer.deleteLater()
@@ -1262,7 +1300,7 @@ class TriggersTabMixin:
                 pass
         self._pending_guests.clear()
         self._callout_claimed.clear()
-        self._guest_claim_sev.clear()
+        self._guest_claims.clear()
 
     def _load_callout_defaults(self) -> dict:
         if not ac.CALLOUT_DEFAULTS_FILE.exists():
@@ -1309,6 +1347,7 @@ class TriggersTabMixin:
     def _load_cached_callouts_ja(self) -> None:
         """Prefer newer translations, then larger maps. Replace snapshots atomically."""
         best_key, parsed = None, {}
+        fields = ("callouts", "phrases", "readings", "names", "names_text")
         _clean = lambda m: {k: v for k, v in (m if isinstance(m, dict) else {}).items()
                             if isinstance(k, str) and isinstance(v, str) and v}
         for src in (ac._CALLOUTS_JA_CACHE, ac._CALLOUTS_JA_BUNDLE):
@@ -1318,21 +1357,22 @@ class TriggersTabMixin:
                 continue
             if not (isinstance(cand, dict) and isinstance(cand.get("callouts"), dict)):
                 continue
-            if not any(_clean(cand.get(field)) for field in
-                       ("callouts", "phrases", "readings", "names", "names_text")):
+            maps = {field: _clean(cand.get(field)) for field in fields}
+            size = sum(map(len, maps.values()))
+            if not size:
                 continue
             try:
                 key = (updater.parse_version(str(cand.get("app_version") or "0")),
-                       len(_clean(cand["callouts"])))
+                       len(maps["callouts"]), size)
             except ValueError:
                 continue
             if best_key is None or key > best_key:
-                best_key, parsed = key, cand
-        self._callouts_ja = _clean(parsed.get("callouts"))
-        self._callouts_phrases_ja = _clean(parsed.get("phrases"))
-        self._callouts_readings = _clean(parsed.get("readings"))    # ja display -> kana reading
-        self._callouts_names_ja = _clean(parsed.get("names"))
-        self._callouts_names_text_ja = _clean(parsed.get("names_text"))
+                best_key, parsed = key, maps
+        self._callouts_ja = parsed.get("callouts", {})
+        self._callouts_phrases_ja = parsed.get("phrases", {})
+        self._callouts_readings = parsed.get("readings", {})
+        self._callouts_names_ja = parsed.get("names", {})
+        self._callouts_names_text_ja = parsed.get("names_text", {})
         self._callouts_phrases_ja_patterns = _compile_phrase_patterns(self._callouts_phrases_ja)
         self._callouts_reading_patterns = _compile_phrase_patterns(
             self._callouts_readings, minimum_literal=1, restrict_choices=False)
@@ -1415,9 +1455,20 @@ class TriggersTabMixin:
         disabled = self._engine_disabled.get(source, set())
         return [ident not in disabled for ident in identifiers]
 
+    def _cancel_local_speech(self, ids=None) -> None:
+        tokens = getattr(self, "_local_speech_tokens", None)
+        if not tokens:
+            return
+        targets = list(tokens) if ids is None else list(ids)
+        for ident in targets:
+            token = tokens.pop(ident, None)
+            if token is not None:
+                token.cancel()
+
     def _set_trigger_enabled(self, trigger: Trigger, enabled: bool) -> None:
         trigger.enabled = enabled
         if not enabled:
+            self._cancel_local_speech((trigger.id,))
             for runner in list(getattr(self, "_status_timers", ())):
                 if runner.trigger is trigger:
                     self._drop_status_timer(runner)
@@ -1508,11 +1559,11 @@ class TriggersTabMixin:
         if enable:
             self._push_timeline_to_plugin()
         else:
+            self._cancel_timeline_speech()
             # Stop local timelines while preserving active cactbot bars.
             if not getattr(self, "_cactbot_mode", False):
                 self._pending_timeline_events = []
                 self._timeline.reset()
-                self._clear_callout_dedup()
             self._push_timeline_to_plugin()
         self._save_triggers()
         self._save_settings()
@@ -1574,9 +1625,10 @@ class TriggersTabMixin:
         self._local_enabled = bool(enabled)
         # Expiry timers run independently of log matching and need explicit cancellation.
         if not self._local_enabled:
+            self._cancel_local_speech()
+            self._cancel_timeline_speech()
             self._clear_status_timers()
             self._clear_seq_runners()
-            self._clear_callout_dedup()
             if not getattr(self, "_cactbot_mode", False):
                 self._pending_timeline_events = []
                 self._timeline.reset()
@@ -1587,8 +1639,9 @@ class TriggersTabMixin:
         if save:
             self._save_settings()
 
-    def _set_triggers_enabled(self, enabled: bool) -> None:
+    def _set_triggers_enabled(self, enabled: bool, *, save: bool = True) -> None:
         """Switch editable callouts without stopping Triggevent automarkers."""
+        self._callout_source_restored = True
         if self._triggers_enabled != bool(enabled):
             tts_interrupt()
         self._triggers_enabled = bool(enabled)
@@ -1600,7 +1653,8 @@ class TriggersTabMixin:
         # Run imported Triggernometry packs alongside Local under this switch.
         if TriggernometryBridge is not None and TriggernometryBridge.is_available():
             self._set_triggernometry_enabled(enabled)
-        self._save_settings()
+        if save:
+            self._save_settings()
 
     def _on_callouts_localized_changed(self, state: int) -> None:
         self._settings["callouts_localized"] = bool(state)
@@ -1714,7 +1768,7 @@ class TriggersTabMixin:
         self._load_triggers(read_snapshot=(stamp, contents))
 
     def _localized_callout(self, t: Trigger) -> str:
-        """Translate unchanged official text by ID, then phrase. Preserve custom text and tokens."""
+        """Try the ID for unchanged official text, then look up the exact phrase for any trigger."""
         if not self._settings.get("callouts_localized", active_locale() == "ja"):
             return t.tts_text
         official = getattr(self, "_official_triggers", {}).get(t.id)

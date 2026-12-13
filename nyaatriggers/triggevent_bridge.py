@@ -7,12 +7,14 @@ from __future__ import annotations
 import json
 import os
 import queue
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+from collections import defaultdict
 from pathlib import Path
 
 from nyaatriggers.paths import bundle_bases as _bundle_bases, bundle_root
@@ -20,10 +22,12 @@ from nyaatriggers.paths import bundle_bases as _bundle_bases, bundle_root
 from PyQt6.QtCore import QObject, pyqtSignal
 
 from nyaatriggers import proc_env
+from nyaatriggers.combatant_responses import triggevent_player_frame
 from nyaatriggers.diagnostics import record, record_engine
 from nyaatriggers.drop_log import log_drop, open_private_log, rotate_one_generation
 from nyaatriggers.engine_build_info import engine_commit as _launch_build_commit
 from nyaatriggers.trigger_engine import apply_replacements
+from nyaatriggers.tts import SpeechToken
 
 # Jars and JRE data may be packaged in separate directories.
 _BASE = bundle_root()
@@ -33,6 +37,14 @@ _MAX_LINE = 1 << 20
 
 _MAX_QUEUE_BYTES = 64 << 20
 _MAX_SPEECH_CANCEL_IDS = 4096
+_NON_BMP_RE = re.compile(r"[\U00010000-\U0010FFFF]")
+
+
+def _feed_line(raw, data):
+    native = triggevent_player_frame(data)
+    if native is not data:
+        raw = json.dumps(native)
+    return raw.replace("\r", " ").replace("\n", " ")
 
 
 def _read_lines_bounded(stream):
@@ -435,9 +447,10 @@ def _make_bundled_jre_executable() -> None:
 
 class TriggeventBridge(QObject):
 
-    # Final int arguments tag the generation so UI slots can reject stale output.
+    # Generation numbers let UI slots reject stale output.
     callout     = pyqtSignal(str, str, int)   # text, severity in {info, alert, alarm}
     tts         = pyqtSignal(str, int)
+    playback    = pyqtSignal(str, int, object)  # text, generation, optional SpeechToken
     status      = pyqtSignal(bool, str, int)
     phrase_seen = pyqtSignal(str)
     inventory   = pyqtSignal(str, int)
@@ -471,6 +484,7 @@ class TriggeventBridge(QObject):
         self._speech_cancel_pending: dict[str, int] = {}
         self._speech_cancel_all_pending: int | None = None
         self._speech_cancel_overflow = -1
+        self._custom_playback: dict[str, SpeechToken] = defaultdict(SpeechToken)
         self._overflow_gen = -1
         self._reader: threading.Thread | None = None
         self._errpump: threading.Thread | None = None
@@ -491,6 +505,7 @@ class TriggeventBridge(QObject):
         # Preserve reader order through GUI delivery.
         self._callout_ready.connect(self._deliver_callout)
         self._speech_cancel_ready.connect(self._acknowledge_speech_cancel)
+        self.playback.connect(self.tts)
 
     def _diagnostic(self, event: str, gen=None, *, throttle_s=0.0, **fields) -> None:
         if throttle_s:
@@ -531,7 +546,7 @@ class TriggeventBridge(QObject):
         return gen is not None and gen == self._gen and self._active
 
     def set_replacements(self, rules: list) -> None:
-        """Replace rules atomically. An empty result suppresses the callout."""
+        """Replace rules atomically. An empty result suppresses the affected text or speech."""
         self._replacements = list(rules or [])
 
     def set_disabled(self, ids) -> None:
@@ -545,6 +560,7 @@ class TriggeventBridge(QObject):
         """Cancel pending output for changed callouts without changing their defaults."""
         changed = frozenset(ids or ())
         with self._state_lock:
+            self._cancel_custom_playback(changed)
             if (not changed or not self._gen_live(self._speech_cancel_gen)
                     or self._speech_cancel_overflow == self._gen):
                 return
@@ -569,6 +585,7 @@ class TriggeventBridge(QObject):
     def cancel_all_speech(self) -> None:
         """Retire speech across a mode change without resetting the engine."""
         with self._state_lock:
+            self._cancel_custom_playback()
             if not self._gen_live(self._speech_cancel_all_gen):
                 return
             self._speech_cancel_seq += 1
@@ -576,6 +593,14 @@ class TriggeventBridge(QObject):
             self._speech_cancel_all_pending = token
         self._diagnostic("engine_cancel", token=token, count=0, speech_cancel_all=True, result="queued")
         self._send_command({"nyaa_cmd": "cancel_speech", "all": True, "token": token})
+
+    def _cancel_custom_playback(self, ids=None) -> None:
+        if ids is None:
+            ids = tuple(self._custom_playback)
+        for cid in ids:
+            validity = self._custom_playback.pop(cid, None)
+            if validity is not None:
+                validity.cancel()
 
     def supports_custom_triggers(self) -> bool:
         return self._active and self._custom_gen == self._gen
@@ -604,7 +629,7 @@ class TriggeventBridge(QObject):
 
     def set_automark(self, enable: bool | None, uri: str | None = None, *,
                     native_umad: bool | None = None, settings: dict | None = None) -> None:
-        """Native automarking starts disabled. Replay its settings after restart."""
+        """Replay automarker settings after restart. NYAA_AUTOMARK=1 requests marking at startup."""
         cmd: dict = {"nyaa_cmd": "set_automark"}
         if enable is not None:
             cmd["enable"] = bool(enable)
@@ -742,9 +767,40 @@ class TriggeventBridge(QObject):
                                          daemon=True, name="triggevent-stderr")
         self._writer = threading.Thread(target=self._write_loop, args=(proc, wq),
                                         daemon=True, name="triggevent-writer")
-        self._reader.start()
-        self._errpump.start()
-        self._writer.start()
+        try:
+            self._reader.start()
+            self._errpump.start()
+            self._writer.start()
+        except RuntimeError as exc:
+            with self._state_lock:
+                self._active = False
+                self._gen += 1
+                self._cancel_custom_playback()
+                self._speech_cancel_pending.clear()
+                self._speech_cancel_all_pending = None
+                gen = self._gen
+                self._proc = None
+                self._retired_procs[id(proc)] = proc
+            # Started pumps close their own pipes after shutdown.
+            for worker, stream in ((self._reader, proc.stdout), (self._errpump, proc.stderr),
+                                   (self._writer, proc.stdin)):
+                if worker.ident is None and stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+            with self._seen_lock:
+                self._seen.clear()
+            try:
+                wq.put_nowait(_STOP)
+            except queue.Full:
+                pass
+            self._signal_group(proc, graceful=True)
+            self._wait_retired()
+            self._diagnostic("engine_error", gen, reason="spawn_failed", error_type=type(exc).__name__)
+            _log(f"worker launch failed: {exc!r}")
+            self.status.emit(False, f"Failed to launch sidecar: {exc}", gen)
+            return
         self.status.emit(True, "Starting Triggevent Engine...", gen)
 
     def stop(self, wait: bool = False) -> None:
@@ -753,6 +809,7 @@ class TriggeventBridge(QObject):
             previous_gen = self._gen
             self._active = False
             self._gen += 1
+            self._cancel_custom_playback()
             self._speech_cancel_pending.clear()
             self._speech_cancel_all_pending = None
             gen = self._gen
@@ -781,8 +838,11 @@ class TriggeventBridge(QObject):
             # Signal the group now because the parent may exit before the background reaper.
             self._signal_group(proc, graceful=True)
             if not wait:
-                threading.Thread(target=self._reap_retired, args=(proc,), daemon=True,
-                                 name="triggevent-reap").start()
+                try:
+                    threading.Thread(target=self._reap_retired, args=(proc,), daemon=True,
+                                     name="triggevent-reap").start()
+                except RuntimeError:
+                    self._reap_retired(proc)
         if wait:
             self._wait_retired()
         self.status.emit(False, "Off", gen)
@@ -821,7 +881,7 @@ class TriggeventBridge(QObject):
             log_drop("engine-feed", "discarded feed frame outside the event protocol")
             return True
         # Keep each JSON message on one protocol line.
-        line = raw_msg.replace("\r", " ").replace("\n", " ")
+        line = _feed_line(raw_msg, data)
         try:
             with self._state_lock:
                 if not self._active:
@@ -857,7 +917,7 @@ class TriggeventBridge(QObject):
                 except (ValueError, TypeError, RecursionError):
                     continue
                 if isinstance(data, dict) and "nyaa_cmd" not in data:
-                    snapshots.append(data)
+                    snapshots.append(triggevent_player_frame(data))
             command.update(nyaa_cmd="recover_log", history=history, state=snapshots)
         return self._recovery_batch(frames, checkpoint, command=command)
 
@@ -875,15 +935,21 @@ class TriggeventBridge(QObject):
             except (ValueError, TypeError, RecursionError):
                 continue
             if isinstance(data, dict) and "nyaa_cmd" not in data:
-                lines.append(raw.replace("\r", " ").replace("\n", " "))
+                lines.append(_feed_line(raw, data))
         lines.append(json.dumps({"nyaa_cmd": "recover_end" if finish or checkpoint is None else "recover_checkpoint",
                                  "checkpoint": checkpoint}))
         state = command.get("nyaa_cmd") if command else ("recover_end" if finish else "catchup")
         state = state if state in ("recover_begin", "recover_log", "recover_end", "catchup") else "catchup"
         fields = dict(state=state, frames=len(lines) - 1 - bool(command),
                       checkpoint=checkpoint, history=bool(command and "history" in command))
+        payload = "\n".join(lines)
+        if payload and max(payload) > "\uffff":
+            # Avoid 4x UCS-4 widening when sparse non-BMP characters mix with ASCII/Latin-1 frames.
+            bmp = _NON_BMP_RE.sub(lambda m: json.dumps(m.group(0))[1:-1], payload)
+            if sys.getsizeof(bmp) < sys.getsizeof(payload):
+                payload = bmp
         try:
-            self._wq.put_nowait("\n".join(lines))
+            self._wq.put_nowait(payload)
         except queue.Full:
             self._diagnostic("engine_recovery", result="rejected", reason="queue_full", **fields)
             return False
@@ -971,6 +1037,7 @@ class TriggeventBridge(QObject):
                 was_current = proc is self._proc and self._active
                 if was_current:
                     self._active = False
+                    self._cancel_custom_playback()
                     self._retired_procs[id(proc)] = proc
                     self._proc = None
             try:
@@ -1084,17 +1151,16 @@ class TriggeventBridge(QObject):
 
 
     def _delivery_block(self, cid, gen: int, tts_only: bool):
-        with self._state_lock:
-            if not self._gen_live(gen):
-                return "stale"
-            if cid in self._disabled:
-                return "disabled"
-            if cid in self._speech_cancel_pending:
-                return "cancel_pending"
-            if self._speech_cancel_all_pending is not None:
-                return "cancel_all_pending"
-            if tts_only and self._speech_cancel_overflow == gen:
-                return "cancel_overflow_pending"
+        if not self._gen_live(gen):
+            return "stale"
+        if cid in self._disabled:
+            return "disabled"
+        if cid in self._speech_cancel_pending:
+            return "cancel_pending"
+        if self._speech_cancel_all_pending is not None:
+            return "cancel_all_pending"
+        if tts_only and self._speech_cancel_overflow == gen:
+            return "cancel_overflow_pending"
         return None
 
     def _deliver_callout(self, payload, gen: int) -> None:
@@ -1105,12 +1171,16 @@ class TriggeventBridge(QObject):
         for channel, content in (("text", text if not tts_only else ""), ("tts", tts)):
             if not content:
                 continue
-            reason = self._delivery_block(cid, gen, tts_only)
+            validity = None
+            with self._state_lock:
+                reason = self._delivery_block(cid, gen, tts_only)
+                if reason is None and channel == "tts" and isinstance(cid, str) and cid.startswith("nyaa:"):
+                    validity = self._custom_playback[cid]
             if reason is None:
                 if channel == "text":
                     self.callout.emit(text, severity, gen)
                 else:
-                    self.tts.emit(tts, gen)
+                    self.playback.emit(tts, gen, validity)
             self._diagnostic("engine_callout", gen, seq=seq, channel=channel,
                              queue_delay_ms=queue_delay_ms, tts_only=tts_only,
                              result="emitted" if reason is None else "filtered", reason=reason)
@@ -1164,7 +1234,7 @@ class TriggeventBridge(QObject):
             sev = msg.get("severity", "info")
             if sev not in ("info", "alert", "alarm"):
                 sev = "info"
-            # Record original phrases before overrides. Empty replacements suppress callouts.
+            # Record original phrases before applying display and speech replacements separately.
             for phrase in (tts, text):
                 self._record_seen(phrase)
             had_engine_text = bool(text)

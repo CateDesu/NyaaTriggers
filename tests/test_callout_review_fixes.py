@@ -16,6 +16,7 @@ from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import QApplication
 
 from nyaatriggers import app_common as ac
+from nyaatriggers.tts import SpeechToken
 from nyaatriggers.main_window import MainWindow
 from nyaatriggers.sequential import SequentialRunner
 from nyaatriggers.trigger_dialog import TriggerDialog
@@ -92,7 +93,10 @@ class CalloutReviewFixTests(unittest.TestCase):
 
         with patch.object(self.host, "_trigger_zone_matches", side_effect=check_zone):
             self.host.dispatch("CAFE", "20")
-        self.speech.assert_called_once_with("In safe", speed=1.0, reading="In safe")
+        token = self.host._local_speech_tokens[active.id]
+        self.assertIsInstance(token, SpeechToken)
+        self.assertFalse(token.cancelled.is_set())
+        self.speech.assert_called_once_with("In safe", speed=1.0, reading="In safe", validity=token)
         self.assertEqual(self.now[0], 1000.0)
 
     def test_tea_waits_six_seconds_and_duplicate_packets_do_not_postpone_it(self):
@@ -106,7 +110,10 @@ class CalloutReviewFixTests(unittest.TestCase):
         self.assertFalse(self.speech.called)
         self.now[0] = 1006.0
         runner._expire()
-        self.speech.assert_called_once_with("TANK LB!!", speed=1.0, reading="TANK LB!!")
+        token = self.host._local_speech_tokens[self.host._triggers[0].id]
+        self.assertIsInstance(token, SpeechToken)
+        self.assertFalse(token.cancelled.is_set())
+        self.speech.assert_called_once_with("TANK LB!!", speed=1.0, reading="TANK LB!!", validity=token)
         self.assertFalse(self.host._seq_runners)
         runner._expire()
         self.assertEqual(self.speech.call_count, 1)
@@ -284,8 +291,11 @@ class CalloutReviewFixTests(unittest.TestCase):
         self.assertFalse(self.speech.called)
         self.host._zone_aliases = ("Eden's Verse: Refulgence (Savage)",)
         self.host.dispatch("4D77", "20")
+        token = self.host._local_speech_tokens[self.host._triggers[0].id]
+        self.assertIsInstance(token, SpeechToken)
+        self.assertFalse(token.cancelled.is_set())
         self.speech.assert_called_once_with("Prepare for mirror knockbacks", speed=1.0,
-                                            reading="Prepare for mirror knockbacks")
+                                            reading="Prepare for mirror knockbacks", validity=token)
 
     def test_consolidated_mechanics_each_submit_one_callout(self):
         for zone, ident in (("Aglaia", "70B4"), ("Aglaia", "709F"), ("Aglaia", "711D"),
@@ -399,7 +409,10 @@ class MigrationTests(unittest.TestCase):
                     dispatch._zone_aliases = ("Everkeep (Extreme)",)
                     with patch("nyaatriggers.main_window.speak") as speech:
                         dispatch.dispatch("9374", "20")
-                        speech.assert_called_once_with(expected, speed=1.0, reading=expected)
+                        token = dispatch._local_speech_tokens[ident]
+                        self.assertIsInstance(token, SpeechToken)
+                        self.assertFalse(token.cancelled.is_set())
+                        speech.assert_called_once_with(expected, speed=1.0, reading=expected, validity=token)
 
     def test_profiles_merge_enabled_choices_without_rewriting_the_saved_profile(self):
         retired, targets = next(iter(REPLACEMENTS.items()))

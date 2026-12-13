@@ -199,6 +199,179 @@ class CactbotRuntimeTests(unittest.TestCase):
         self.load_user()
         self.assertTrue(self.js("liveOptions.DisabledTriggers['User trigger'] === true").toBool())
 
+    def test_bundled_trigger_sets_retry_until_webpack_chunks_initialize(self):
+        engine = QJSEngine()
+        def run(code):
+            result = engine.evaluate(code)
+            if result.isError():
+                self.fail(result.toString())
+            return result
+        run("""
+            var window = this, reports = [], pending = [];
+            var document = {getElementById: function() {return {};}};
+            var MutationObserver = function() {this.observe = function() {};};
+            var qt = {webChannelTransport: {}};
+            var QWebChannel = function(t, cb) {
+                cb({objects: {harvester: {fromCactbot: function(k, p) {reports.push([k, JSON.parse(p)]);}}}});
+            };
+            var setTimeout = function(cb) {pending.push(cb);};
+            var WebSocket = function() {};
+            WebSocket.prototype.send = WebSocket.prototype.addEventListener = function() {};
+            window.Options = {DisabledTriggers: {}, Triggers: []};
+        """)
+        run(_HARVEST_JS)
+        # First poll sees no webpackChunkcactbot; second sees an unhooked plain array.
+        run("""
+            window.webpackChunkcactbot = [[[12], {77: function() {}}]];
+            pending.splice(0).forEach(function(cb) { cb(); });
+        """)
+        self.assertEqual(run("window.webpackChunkcactbot.length").toInt(), 1)
+        run("""
+            var manifest = {'builtin.ts': {id: 'Builtin set', zoneId: 500, triggers: [{id: 'Builtin trigger'}]}};
+            window.webpackChunkcactbot.push = function(c) {
+                if (c[2]) c[2](function() {return {default: manifest};});
+            };
+            pending.splice(0).forEach(function(cb) { cb(); });
+        """)
+        inventory = json.loads(run("JSON.stringify(reports.filter(function(r) {return r[0] === 'triggers';}))").toString())
+        self.assertTrue(inventory)
+        self.assertEqual({row["id"] for row in inventory[-1][1]}, {"Builtin trigger"})
+
+    def test_webpack5_installed_chunks_lazy_chunks_and_early_user_triggers_all_enumerate(self):
+        engine = QJSEngine()
+        def run(code):
+            result = engine.evaluate(code)
+            if result.isError():
+                self.fail(result.toString())
+            return result
+        run("""
+            var window = this, reports = [], pending = [];
+            var document = {getElementById: function() {return {};}};
+            var MutationObserver = function() {this.observe = function() {};};
+            var qt = {webChannelTransport: {}};
+            var QWebChannel = function(t, cb) {
+                cb({objects: {harvester: {fromCactbot: function(k, p) {reports.push([k, JSON.parse(p)]);}}}});
+            };
+            var setTimeout = function(cb) {pending.push(cb);};
+            var WebSocket = function() {};
+            WebSocket.prototype.send = WebSocket.prototype.addEventListener = function() {};
+            window.Options = {DisabledTriggers: {}, Triggers: [{
+                id: 'User set', zoneId: 400, triggers: [{id: 'User trigger'}]
+            }]};
+            var installedChunks = {}, modules = {};
+            function __webpack_require__(id) {
+                var m = {exports: {}};
+                modules[id](m, m.exports, __webpack_require__);
+                return m.exports;
+            }
+            var chunks = window.webpackChunkcactbot = [], parentPush = Array.prototype.push.bind(chunks);
+            chunks.push = function(data) {
+                var ids = data[0], mods = data[1], rt = data[2];
+                if (ids.some(function(id) { return installedChunks[id] !== 0; })) {
+                    for (var k in mods) modules[k] = mods[k];
+                    if (rt) rt(__webpack_require__);
+                }
+                parentPush(data);
+                for (var i = 0; i < ids.length; i++) installedChunks[ids[i]] = 0;
+            };
+            chunks.push([[1], {10: function(m, e) { e.app = true; }}]);
+        """)
+        run(_HARVEST_JS)
+        # Chunk 2 arrives after initial poll (which already saw User trigger and non-trigger chunk 1).
+        run("""
+            window.webpackChunkcactbot.push([[2], {77: function(m, e) {
+                e.default = {'a.ts': {id: 'Set A', zoneId: 500, triggers: [{id: 'Trigger A'}]}};
+            }}]);
+            pending.splice(0).forEach(function(cb) { cb(); });
+            window.webpackChunkcactbot.push([[3], {78: function(m, e) {
+                e.default = {'b.ts': {id: 'Set B', zoneId: 501, triggers: [{id: 'Trigger B'}]}};
+            }}]);
+            pending.splice(0).forEach(function(cb) { cb(); });
+        """)
+        inventory = json.loads(run("JSON.stringify(reports.filter(function(r) {return r[0] === 'triggers';}))").toString())
+        self.assertTrue(inventory)
+        self.assertEqual({row["id"] for row in inventory[-1][1]},
+                         {"User trigger", "Trigger A", "Trigger B"})
+
+    def test_split_chunk_dependency_and_post_poll_lazy_chunks_still_enumerate(self):
+        engine = QJSEngine()
+        def run(code):
+            result = engine.evaluate(code)
+            if result.isError():
+                self.fail(result.toString())
+            return result
+        run("""
+            var window = this, reports = [], timers = [], nowMs = 0;
+            var document = {getElementById: function() {return {};}};
+            var MutationObserver = function() {this.observe = function() {};};
+            var qt = {webChannelTransport: {}};
+            var QWebChannel = function(t, cb) {
+                cb({objects: {harvester: {fromCactbot: function(k, p) {reports.push([nowMs, k, JSON.parse(p)]);}}}});
+            };
+            var setTimeout = function(cb, ms) { timers.push({at: nowMs + (ms || 0), cb: cb}); };
+            function advanceTo(targetMs) {
+                while (true) {
+                    var nextIdx = -1;
+                    for (var i = 0; i < timers.length; i++) {
+                        if (timers[i].at <= targetMs && (nextIdx === -1 || timers[i].at < timers[nextIdx].at))
+                            nextIdx = i;
+                    }
+                    if (nextIdx === -1) break;
+                    var item = timers.splice(nextIdx, 1)[0];
+                    nowMs = item.at;
+                    item.cb();
+                }
+                nowMs = targetMs;
+            }
+            var WebSocket = function() {};
+            WebSocket.prototype.send = WebSocket.prototype.addEventListener = function() {};
+            var installedChunks = {}, modules = {}, cache = {};
+            function __webpack_require__(id) {
+                if (cache[id]) return cache[id].exports;
+                var m = cache[id] = {exports: {}};
+                var threw = true;
+                try {
+                    modules[id](m, m.exports, __webpack_require__);
+                    threw = false;
+                } finally {
+                    if (threw) delete cache[id];
+                }
+                return m.exports;
+            }
+            var chunks = window.webpackChunkcactbot = [], parentPush = Array.prototype.push.bind(chunks);
+            chunks.push = function(data) {
+                var ids = data[0], mods = data[1], rt = data[2];
+                if (ids.some(function(id) { return installedChunks[id] !== 0; })) {
+                    for (var k in mods) modules[k] = mods[k];
+                    if (rt) rt(__webpack_require__);
+                }
+                parentPush(data);
+                for (var i = 0; i < ids.length; i++) installedChunks[ids[i]] = 0;
+            };
+            chunks.push([[2], {77: function(m, e, req) {
+                var helper = req(88);
+                e.default = {'raid.ts': {id: 'Raid', zoneId: 500, triggers: [{id: helper.prefix + ' Raidwide'}]}};
+            }}]);
+        """)
+        run(_HARVEST_JS)
+        run("""
+            advanceTo(100);
+            window.__nyaaCaptureOptions({DisabledTriggers: {}, Triggers: [{id: 'User', triggers: [{id: 'User trigger'}]}]});
+            advanceTo(11000);
+            var activeTimersAt11s = timers.length;
+            advanceTo(25000);
+            window.webpackChunkcactbot.push([[3], {88: function(m, e) { e.prefix = 'Boss'; }}]);
+            window.webpackChunkcactbot.push([[4], {99: function(m, e) {
+                e.default = {'lazy.ts': {id: 'Lazy', zoneId: 501, triggers: [{id: 'Lazy Trigger'}]}};
+            }}]);
+            advanceTo(30000);
+        """)
+        self.assertGreater(run("activeTimersAt11s").toInt(), 0)
+        inventory = json.loads(run("JSON.stringify(reports.filter(function(r) {return r[1] === 'triggers';}))").toString())
+        self.assertTrue(inventory)
+        self.assertEqual({row["id"] for row in inventory[-1][2]},
+                         {"User trigger", "Boss Raidwide", "Lazy Trigger"})
+
 
 if __name__ == '__main__':
     unittest.main()

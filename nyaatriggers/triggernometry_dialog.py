@@ -179,8 +179,6 @@ class ConditionsWidget(QWidget):
         return item.data(0, Qt.ItemDataRole.UserRole) if item else None
 
     def _add(self, group):
-        if self.element is None:
-            self.element = ET.Element("Condition", Enabled="true", Grouping="And")
         target = self.selected()
         if target is None or target.tag not in ("Condition", "ConditionGroup"):
             target = self.element
@@ -192,6 +190,11 @@ class ConditionsWidget(QWidget):
                                 ExpressionTypeR="String", ConditionType="StringEqualNocase")
         updated = self._edit(child)
         if updated is not None:
+            if self.element is None:
+                self.element = ET.Element("Condition", Enabled="true", Grouping="And")
+                target = self.element
+            elif target is self.element and not any(isinstance(item.tag, str) for item in self.element):
+                self.element.set("Enabled", "true")
             target.append(updated)
         self.refresh()
 
@@ -242,6 +245,12 @@ class ConditionsWidget(QWidget):
                 if selected in list(parent):
                     parent.remove(selected)
                     break
+            if not any(isinstance(item.tag, str) for item in self.element):
+                if (len(self.element) or (self.element.text or "").strip()
+                        or self.element.attrib.keys() - {"Enabled", "Grouping"}):
+                    self.element.set("Enabled", "false")
+                else:
+                    self.element = None
         self.refresh()
 
 
@@ -306,7 +315,7 @@ class ActionDialog(QDialog):
                 value = widget.toPlainText()
             else:
                 value = widget.text()
-            if key == "TriggerId" and not value:
+            if key == "TriggerId" and (not value or self.fields["TriggerOp"].currentData() == "CancelAllTrigger"):
                 self.element.attrib.pop(key, None)
             else:
                 self.element.set(key, value)
@@ -476,10 +485,13 @@ class TriggernometryDialog(QDialog):
         self.tabs.addTab(page, _("Actions"))
         self.refresh_actions()
 
+    def _action_container(self, action):
+        return next(container for container in self.current.findall("Actions") if action in list(container))
+
     def refresh_actions(self):
         self.actions.clear()
-        container = self.current.find("Actions")
-        self.action_elements = [] if container is None else [a for a in container if a.tag == "Action"]
+        self.action_elements = [action for container in self.current.findall("Actions")
+                                for action in container if action.tag == "Action"]
         self.action_elements.sort(key=_action_order)
         for action in self.action_elements:
             kind = action.get("ActionType", "")
@@ -509,9 +521,8 @@ class TriggernometryDialog(QDialog):
         updated = self._edit_action(action)
         if updated is None:
             return
-        container = self.current.find("Actions")
-        if container is None:
-            container = ET.SubElement(self.current, "Actions")
+        containers = self.current.findall("Actions")
+        container = containers[-1] if containers else ET.SubElement(self.current, "Actions")
         updated.set("OrderNumber", str(max((_action_order(a) for a in self.action_elements), default=0) + 1))
         container.append(updated)
         self.refresh_actions()
@@ -524,7 +535,7 @@ class TriggernometryDialog(QDialog):
         action = self.action_elements[index]
         updated = self._edit_action(action)
         if updated is not None:
-            container = self.current.find("Actions")
+            container = self._action_container(action)
             position = list(container).index(action)
             container.remove(action)
             container.insert(position, updated)
@@ -534,7 +545,8 @@ class TriggernometryDialog(QDialog):
     def remove_action(self):
         index = self.actions.currentRow()
         if index >= 0:
-            self.current.find("Actions").remove(self.action_elements[index])
+            action = self.action_elements[index]
+            self._action_container(action).remove(action)
             self.refresh_actions()
 
     def move_action(self, direction):
@@ -544,12 +556,14 @@ class TriggernometryDialog(QDialog):
             return
         elements = self.action_elements
         elements[index], elements[other] = elements[other], elements[index]
-        container = self.current.find("Actions")
-        for action in elements:
-            container.remove(action)
         for position, action in enumerate(elements, 1):
             action.set("OrderNumber", str(position))
-            container.append(action)
+        containers = self.current.findall("Actions")
+        if len(containers) == 1:
+            container = containers[0]
+            positions = [i for i, child in enumerate(container) if child.tag == "Action"]
+            for position, action in zip(positions, elements):
+                container[position] = action
         self.refresh_actions()
         self.actions.setCurrentRow(other)
 

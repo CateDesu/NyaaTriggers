@@ -6,9 +6,10 @@ from __future__ import annotations
 import time
 from uuid import uuid4
 
+from nyaatriggers.combatant_responses import _zone_boundary
 from nyaatriggers.drop_log import log_drop
 
-METER_LOG_TYPES = frozenset(("01", "02", "03", "21", "22", "24", "25", "33"))
+METER_LOG_TYPES = frozenset(("01", "02", "03", "04", "21", "22", "24", "25", "33"))
 
 # ActorControl command for a wipe or reset.
 _WIPE_COMMAND = "4000000F"
@@ -94,14 +95,22 @@ Extended damage 426B4001 gives 82539, correcting the older LogGuide caption."""
     if not 0 <= v <= 0xFFFFFFFF:
         # Reject amounts outside the wire's 32 bits.
         v = 0
-    if kind == "heal" and 0 < v < 0x10000:
-        # Small literal heals such as Plenary are already unshifted.
-        amount = v
-    elif kind == "damage" and v & 0x0100:
+    on_source = bool(f & 0x100)
+    if kind == "damage" and v & 0x0100:
         # The invulnerability flag means no damage was dealt.
         amount = 0
-    elif v & 0x4000:        # The low byte becomes the high byte of extended damage.
+    elif kind == "heal" and on_source and v == 0x8000:
+        # An on-source heal carrying only the 0x8000 flag bit healed for zero.
+        amount = 0
+    elif v & 0x4000 and (
+            kind != "heal"
+            or v >= 0x10000
+            or ((v & 0xFF00) == (0xC000 if on_source else 0x4000) and 0 < (v & 0xFF) <= 0x0F)):
+        # The low byte becomes the high byte of extended damage or heals.
         amount = ((v & 0xFF) << 16) | (v >> 16)
+    elif kind == "heal" and 0 < v < 0x10000:
+        # Small literal heals such as Plenary are already unshifted.
+        amount = v
     else:
         amount = v >> 16
     return kind, amount, crit, dh
@@ -150,7 +159,7 @@ class _Encounter:
                  "wall_start", "pull_id")
 
     def __init__(self, title: str, zone: str, start: float,
-                 wall_start: "float | None" = None) -> None:
+                 wall_start: "float | None" = None, *, pull_id=None) -> None:
         self.title = title
         self.zone = zone
         self.start = start
@@ -158,7 +167,7 @@ class _Encounter:
         self.last_damage: "float | None" = None
         self.combatants: "dict[int, _Combatant]" = {}
         self.wall_start = wall_start
-        self.pull_id = str(uuid4())
+        self.pull_id = pull_id or str(uuid4())
 
 
 class DpsMeter:
@@ -167,6 +176,7 @@ class DpsMeter:
     def __init__(self, clock=None) -> None:
         self._clock = clock or time.monotonic
         self._zone = ""
+        self._last_raw_zone = None
         self._awaiting_zone_metadata = True
         self._me_id: "int | None" = None
         self._jobs: "dict[int, int]" = {}
@@ -262,7 +272,7 @@ class DpsMeter:
         self.current = _Encounter(self._zone or "Encounter", self._zone,
                                   now, wall)
         self._view = _Encounter(self._zone or "Encounter", self._zone,
-                                now, wall)
+                                now, wall, pull_id=self.current.pull_id)
         self._notify_pull(self.on_pull_start, self.full_snapshot())
 
     @staticmethod
@@ -304,9 +314,9 @@ class DpsMeter:
         view = self._view
         if view is None:
             return
-        if view.last_damage is not None \
-                and now - view.last_damage > self._idle_timeout:
-            self._view = view = _Encounter(view.title, view.zone, now)
+        last = view.last_damage if view.last_damage is not None else view.start
+        if now - last > self._idle_timeout:
+            self._view = view = _Encounter(view.title, view.zone, now, pull_id=view.pull_id)
         view.last_damage = now
 
     def _view_paused(self, now: float) -> bool:
@@ -328,7 +338,11 @@ class DpsMeter:
         self._names.clear()
         self._me_id = None
         self._zone = ""
+        self._last_raw_zone = None
         self._awaiting_zone_metadata = True
+
+    def is_repeated_raw_zone(self, raw: str) -> bool:
+        return raw == self._last_raw_zone
 
     def set_zone_metadata(self, name: str, *, zone_changed: bool | None = None) -> None:
         """Finalize known zone changes before clearing the overlay. False marks current-zone metadata."""
@@ -347,6 +361,7 @@ class DpsMeter:
         if not first_metadata:
             self.finalize("duty-left")
             self._last_end_time = float("-inf")
+            self._last_raw_zone = None
         self._zone = name
         # Preserve roster data before initial metadata, then clear it on zone changes.
         if not first_metadata:
@@ -366,7 +381,9 @@ class DpsMeter:
         """Process falling combat edges before rising ones to separate consecutive pulls."""
         act, game = bool(in_act), bool(in_game)
         if self.current is not None and (
-                (self._in_act and not act) or (self._in_game and not game)):
+                (not act and not game)
+                or (self._in_act and not act)
+                or (self._in_game and not game)):
             self.finalize()
         if (act and not self._in_act) or (game and not self._in_game):
             self._begin()
@@ -380,11 +397,13 @@ class DpsMeter:
         t = fields[0]
         try:
             if t == "01":
-                self._on_zone(fields)
+                self._on_zone(fields, raw or "|".join(fields))
             elif t == "02":
                 self._on_primary_player(fields)
             elif t == "03":
                 self._on_add_combatant(fields)
+            elif t == "04":
+                self._on_remove_combatant(fields)
             elif t in ("21", "22"):
                 self._on_ability(fields)
             elif t == "24":
@@ -404,12 +423,14 @@ class DpsMeter:
         except Exception:  # noqa: BLE001
             log_drop("dps-meter", f"skipped malformed {t} line: {str(raw)[:140]}")
 
-    def _on_zone(self, fields: "list[str]") -> None:
-        if len(fields) <= 3:
+    def _on_zone(self, fields: "list[str]", raw: str = "") -> None:
+        if len(fields) <= 3 or self.is_repeated_raw_zone(raw):
             return
         # Actor IDs can change when reentering the same instance.
         self.finalize("duty-left")
         self._last_end_time = float("-inf")
+        boundary = _zone_boundary(raw) if raw else None
+        self._last_raw_zone = raw if boundary is not None and boundary[1] else None
         self._zone = fields[3].strip()
         self._awaiting_zone_metadata = False
         self._jobs.clear()
@@ -453,6 +474,17 @@ class DpsMeter:
             if enc is not None and aid in enc.combatants:
                 self._combatant(enc, aid)
 
+    def _on_remove_combatant(self, fields: "list[str]") -> None:
+        if len(fields) <= 2:
+            return
+        aid = _actor_int(fields[2])
+        if aid is None:
+            return
+        self._owners.pop(aid, None)
+        self._names.pop(aid, None)
+        self._jobs.pop(aid, None)
+        self._roster_jobs.pop(aid, None)
+
     def _on_ability(self, fields: "list[str]") -> None:
         if len(fields) < 24:
             return
@@ -486,8 +518,14 @@ class DpsMeter:
             if flags & 0xFF == 0x1D:
                 reflected = True
                 continue
-            effects.append((*_unpack_effect(fields[i], fields[i + 1]), reflected,
-                            bool(flags & 0x100)))
+            kind, amount, crit, dh = _unpack_effect(fields[i], fields[i + 1])
+            on_source = bool(flags & 0x100)
+            if not self._effect_affects_player(
+                    kind, reflected, on_source, src_key, tgt_key, sid, tid):
+                continue
+            effects.append((kind, amount, crit, dh, reflected, on_source))
+        if not effects:
+            return
         # Pre-pull healing and buffs must not start the clock.
         if self.current is None:
             if not any(e[0] in ("damage", "miss") for e in effects):
@@ -503,21 +541,44 @@ class DpsMeter:
                 self._apply_ability(enc, fields, effects, now,
                                     src_key, tgt_key, sid, tid, owner_name)
 
+    @staticmethod
+    def _effect_affects_player(kind: str, reflected: bool, on_source: bool,
+                               src_key: "int | None", tgt_key: "int | None",
+                               sid: "int | None", tid: "int | None") -> bool:
+        if kind == "none":
+            return False
+        if kind == "damage":
+            if reflected:
+                return tgt_key is not None or (src_key is not None and src_key == sid)
+            return src_key is not None or (tgt_key is not None and tgt_key == tid)
+        if kind == "miss":
+            return not reflected and src_key is not None
+        if kind == "heal":
+            if src_key is not None:
+                return True
+            recipient, recipient_id = (src_key, sid) if on_source else (tgt_key, tid)
+            return recipient is not None and recipient == recipient_id
+        return False
+
     def _apply_ability(self, enc: _Encounter, fields: "list[str]",
                        effects: list, now: float,
                        src_key: "int | None", tgt_key: "int | None",
                        sid: "int | None", tid: "int | None",
                        owner_name: str) -> None:
-        if any(e[0] != "none" for e in effects):
-            enc.last = now
+        if not effects:
+            return
+        enc.last = now
+        has_swing = any(e[0] in ("damage", "miss") and not e[4] for e in effects)
+        src_acted = has_swing or any(e[0] == "heal" for e in effects)
         ability = fields[5] if len(fields) > 5 else ""
         src = None
-        if src_key is not None:
+        if src_key is not None and src_acted:
             src = self._combatant(enc, src_key,
                                   fields[3] if src_key == sid else owner_name)
         if src is not None:
-            # ACT counts only damaging ability lines as swings.
-            src.swings += 1
+            if has_swing:
+                # A miss or an invulnerable target still counts as a swing.
+                src.swings += 1
             src.touch(now)
         reflector = None
         for kind, amount, crit, dh, reflected, on_source in effects:
@@ -580,7 +641,7 @@ class DpsMeter:
         app_id = _actor_int(fields[17])
         app_key = self._player_key(app_id)
         tgt_key = self._player_key(tid)
-        if app_key is None and (which != "DoT" or tgt_key is None or tgt_key != tid):
+        if app_key is None and (which not in ("DoT", "HoT") or tgt_key is None or tgt_key != tid):
             return
         if self.current is None:
             # Only positive DoT damage involving a player can start an encounter here.
@@ -604,8 +665,8 @@ class DpsMeter:
         if which not in ("DoT", "HoT") or amount <= 0:
             # Empty or unsupported ticks must not extend activity timestamps.
             return
-        enc.last = now
         if which == "DoT":
+            enc.last = now
             if app_key is not None:
                 c = self._combatant(enc, app_key,
                                     fields[18] if app_key == app_id else "")
@@ -617,11 +678,16 @@ class DpsMeter:
                 t.damagetaken += amount
         elif which == "HoT":
             if app_key is not None:
+                enc.last = now
                 c = self._combatant(enc, app_key,
                                     fields[18] if app_key == app_id else "")
                 c.healed += amount
                 c.touch(now)
-            if tgt_key is not None and tgt_key == tid:
+                if tgt_key is not None and tgt_key == tid:
+                    self._combatant(enc, tgt_key, fields[3]).healstaken += amount
+            elif tgt_key is not None and tgt_key == tid and (
+                    tgt_key in enc.combatants or tgt_key == self._me_id):
+                # Unattributed or NPC HoTs credit existing participants without extending pull duration.
                 self._combatant(enc, tgt_key, fields[3]).healstaken += amount
 
     def _on_death(self, fields: "list[str]", now=None) -> None:

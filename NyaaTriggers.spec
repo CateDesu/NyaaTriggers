@@ -46,7 +46,7 @@ except ModuleNotFoundError:
 if _webengine_spec is None:
     raise SystemExit(
         '[spec] PyQt6-WebEngine is not installed in the build environment: '
-        'pip install PyQt6-WebEngine==6.11.0 (keep in sync with requirements.txt)')
+        'pip install PyQt6-WebEngine==6.140.0 (keep in sync with requirements.txt)')
 
 # Packaged builds require websockets despite the optional source import.
 try:
@@ -56,9 +56,9 @@ except ModuleNotFoundError:
 if _ws_client_spec is None:
     raise SystemExit(
         '[spec] websockets is not installed in the build environment: '
-        'pip install websockets==16.1.1 (keep in sync with requirements.txt)')
+        'pip install websockets==17.4 (keep in sync with requirements.txt)')
 
-# Bundle the default Piper voice only. Kokoro uses files beside the executable.
+# Kokoro loads from voices/ beside the executable.
 for f in sorted(glob.glob('voices/en_US-*.onnx') + glob.glob('voices/en_US-*.onnx.json')):
     datas.append((f, 'voices'))
 
@@ -87,7 +87,8 @@ for f in sorted(glob.glob('lang/*.json')):
     datas.append((f, 'lang'))
 from PyQt6.QtCore import QLibraryInfo
 qt_translations = QLibraryInfo.path(QLibraryInfo.LibraryPath.TranslationsPath)
-datas.append((os.path.join(qt_translations, 'qtbase_ja.qm'), 'lang'))
+for catalog in ('qtbase_ja.qm', 'qtwebsockets_ja.qm'):
+    datas.append((os.path.join(qt_translations, catalog), 'lang'))
 datas.append(('lang/SOURCES.txt', 'lang'))
 datas.append(('assets/game_data_ja.json', 'assets'))
 
@@ -156,7 +157,7 @@ a = Analysis(
     noarchive=False,
 )
 
-# Exclude keyboard libraries that can bring incompatible X11 versions.
+# Require the X11 libraries used by Qt on Linux.
 if sys.platform.startswith('linux'):
     required_x11 = {
         'libxkbcommon.so.0', 'libxkbcommon-x11.so.0', 'libxcb-xkb.so.1',

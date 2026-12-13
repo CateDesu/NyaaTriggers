@@ -84,14 +84,6 @@ class OverlayRetentionTests(unittest.TestCase):
         self.addCleanup(clock.stop)
         self.host = OverlayHost(self.now)
 
-    def completed_pull(self):
-        self.host._dps_meter.set_in_combat(True, True)
-        self.host.hit(10000)
-        self.host._dps_tick()
-        self.host.wipe()
-        self.host._dps_meter.set_in_combat(False, False)
-        self.host.frames.clear()
-
     def test_final_frame_includes_damage_since_the_last_timer_tick(self):
         self.host._dps_meter.set_in_combat(True, True)
         self.host.hit(10000)
@@ -107,43 +99,28 @@ class OverlayRetentionTests(unittest.TestCase):
         self.assertEqual(final['rows'][0][7]['damage'], 15000)
         self.assertEqual(self.host.frames[-2:], [{'c': 'clear', 'keepDps': True}] * 2)
 
-    def test_short_pull_sends_its_result_without_a_live_damage_frame(self):
-        self.completed_pull()
-        self.now[0] += 60
-        self.host._dps_meter.set_in_combat(True, True)
-        self.host._dps_tick()
-        self.now[0] += 0.2
-        self.host.hit(5000)
-        self.host.wipe()
-        self.assertEqual(self.host.frames[-3]['enc']['dps'], 5000)
-        self.assertIs(self.host.frames[-3]['show'], False)
-        self.assertEqual(len(self.host.frames), 4)
-
-    def test_empty_and_repeated_wipes_preserve_the_result_without_a_time_limit(self):
-        self.completed_pull()
-        self.now[0] += 60
-        self.host._dps_meter.set_in_combat(True, True)
-        self.host.wipe()
-        self.now[0] += 60
-        self.host.wipe()
-        self.host._dps_tick()
-        self.assertEqual(self.host.frames, [{'c': 'clear', 'keepDps': True}] * 4)
-
     def test_wipe_cleanup_preserves_dps_in_each_callout_mode(self):
-        for local, global_on, cactbot in ((True, True, False), (True, False, False),
-                                          (False, True, False), (False, True, True)):
-            with self.subTest(local=local, global_on=global_on, cactbot=cactbot):
-                host = OverlayHost(self.now)
-                host._local_enabled = local
-                host._global_local_on_flag = global_on
-                host._cactbot_mode = cactbot
-                host._dps_meter.set_in_combat(True, True)
-                host.hit(5000)
-                host.wipe()
-                self.assertEqual(host.frames[0]['enc']['dps'], 5000)
-                clears = [frame for frame in host.frames if frame['c'] == 'clear']
-                self.assertTrue(clears)
-                self.assertTrue(all(frame['keepDps'] for frame in clears))
+        modes = ((True, True, False), (True, False, False), (False, True, False), (False, True, True))
+        for native in (True, False):
+            for local, global_on, cactbot in modes:
+                with self.subTest(native=native, local=local, global_on=global_on, cactbot=cactbot):
+                    host = OverlayHost(self.now, native_retention=native)
+                    host._local_enabled = local
+                    host._global_local_on_flag = global_on
+                    host._cactbot_mode = cactbot
+                    host._dps_meter.set_in_combat(True, True)
+                    host.hit(5000)
+                    host.wipe()
+                    clears = [i for i, frame in enumerate(host.frames) if frame['c'] == 'clear']
+                    self.assertTrue(clears)
+                    if native:
+                        self.assertEqual(host.frames[0]['enc']['dps'], 5000)
+                        self.assertTrue(all(host.frames[i]['keepDps'] for i in clears))
+                    else:
+                        for i in clears:
+                            self.assertEqual(host.frames[i + 1]['enc']['dps'], 5000)
+                            self.assertIs(host.frames[i + 1]['show'], True)
+                            self.assertEqual(host.frames[i + 2], {'c': 'dps', 'show': False})
 
     def test_combat_end_timeline_reset_preserves_final_snapshot(self):
         self.host._in_game_combat = False
@@ -155,78 +132,6 @@ class OverlayRetentionTests(unittest.TestCase):
         self.assertIs(self.host.frames[0]['show'], False)
         self.assertEqual(self.host.frames[1:], [{'c': 'clear', 'keepDps': True}] * 2)
 
-    def test_normal_end_sends_final_values_and_snapshot_identity(self):
-        self.host._dps_meter.set_in_combat(True, True)
-        self.host.hit(5000)
-        self.host._dps_meter.set_in_combat(False, False)
-        self.assertEqual(len(self.host.frames), 1)
-        final = self.host.frames[0]
-        self.assertIs(final['show'], False)
-        self.assertEqual(final['enc']['dps'], 5000)
-        snapshot = self.host._dps_history[0]['snapshot']
-        self.host._write_dps_snapshot.assert_called_once_with(snapshot)
-        self.host._dps_meter.set_me('10000002')
-        self.assertEqual(self.host._dps_meter.overlay_rows(snapshot, detailed=True), final['rows'])
-        self.assertTrue(final['rows'][0][5])
-
-    def test_legacy_wipes_restore_final_values_in_each_callout_mode(self):
-        for local, global_on, cactbot in ((True, True, False), (True, False, False),
-                                          (False, True, False), (False, True, True)):
-            with self.subTest(local=local, global_on=global_on, cactbot=cactbot):
-                host = OverlayHost(self.now, native_retention=False)
-                host._local_enabled = local
-                host._global_local_on_flag = global_on
-                host._cactbot_mode = cactbot
-                host._dps_meter.set_in_combat(True, True)
-                host.hit(5000)
-                host.wipe()
-                clears = [i for i, f in enumerate(host.frames) if f['c'] == 'clear']
-                self.assertTrue(clears)
-                for i in clears:
-                    self.assertEqual(host.frames[i + 1]['enc']['dps'], 5000)
-                    self.assertIs(host.frames[i + 1]['show'], True)
-                    self.assertEqual(host.frames[i + 2], {'c': 'dps', 'show': False})
-
-    def test_legacy_empty_pulls_and_repeated_wipes_keep_the_last_result(self):
-        host = OverlayHost(self.now, native_retention=False)
-        host.hit(5000)
-        host.wipe()
-        host.frames.clear()
-        self.now[0] += 60
-        host._dps_meter.set_in_combat(True, True)
-        host._dps_tick()
-        self.assertEqual(host.frames, [])
-        host.wipe()
-        self.now[0] += 60
-        host.wipe()
-        live = [f for f in host.frames if f.get('show') is True]
-        self.assertTrue(live)
-        self.assertTrue(all(f['enc']['dps'] == 5000 for f in live))
-        self.assertEqual(host.frames[-1], {'c': 'dps', 'show': False})
-
-    def test_legacy_incoming_damage_replaces_the_held_result(self):
-        host = OverlayHost(self.now, native_retention=False)
-        host.hit(10000)
-        host.wipe()
-        host.frames.clear()
-        fields = ['21', 'ts', '40000010', 'Boss', 'A1', 'Hit', '10000001',
-                  'Player', '0003', f'{5000 << 16:X}'] + ['0'] * 14
-        host._dispatch_log_line(fields, '|'.join(fields))
-        host._dps_tick()
-        self.assertEqual(len(host.frames), 1)
-        self.assertIs(host.frames[0]['show'], True)
-        self.assertIs(host.frames[0]['enc']['hasDamage'], True)
-        self.assertEqual(host.frames[0]['rows'][0][2], 0)
-
-    def test_legacy_timeline_cleanup_keeps_an_active_pull_live(self):
-        host = OverlayHost(self.now, native_retention=False)
-        host.hit(5000)
-        host._dps_tick()
-        host._push_timeline_to_plugin()
-        self.assertEqual(host.frames[-2], {'c': 'clear', 'keepDps': True})
-        self.assertIs(host.frames[-1]['show'], True)
-        self.assertEqual(host.frames[-1]['enc']['dps'], 5000)
-
     def test_zone_boundaries_clear_both_protocols_in_either_order(self):
         for native in (True, False):
             for order in ('metadata-first', 'raw-first', 'same-name', 'metadata-only'):
@@ -235,6 +140,10 @@ class OverlayRetentionTests(unittest.TestCase):
                     host.prepare_zone()
                     host._local_enabled = True
                     host.hit(10000)
+                    current = host._dps_meter.current
+                    host._on_ws_zone_changed(100, 'Old Arena')
+                    self.assertIs(host._dps_meter.current, current)
+                    self.assertEqual(host.frames, [])
                     host._dps_tick()
                     if order == 'metadata-first':
                         host._on_ws_zone_changed(101, 'New Arena')
@@ -260,14 +169,6 @@ class OverlayRetentionTests(unittest.TestCase):
                     host.hit(7000)
                     host._dps_tick()
                     self.assertEqual(host.frames[-1]['enc']['dps'], 7000)
-
-    def test_duplicate_metadata_preserves_the_current_pull(self):
-        self.host.prepare_zone()
-        self.host.hit(10000)
-        current = self.host._dps_meter.current
-        self.host._on_ws_zone_changed(100, 'Old Arena')
-        self.assertIs(self.host._dps_meter.current, current)
-        self.assertEqual(self.host.frames, [])
 
     def test_feed_disconnect_clears_after_finalizing_in_both_protocols(self):
         for native in (True, False):

@@ -10,8 +10,8 @@ from nyaatriggers.locale_util import _
 from nyaatriggers.time_format import format_datetime
 from nyaatriggers.game_locale import localized_metadata
 from nyaatriggers import theme, app_common as ac
-from nyaatriggers.recap_filters import DEFAULT_HIDDEN_STATUSES, hidden_statuses
-from nyaatriggers.ui.recap_widgets import RecapDelegate, RecapIcons, status_key, status_name
+from nyaatriggers.recap_filters import DEFAULT_HIDDEN_STATUSES, collect_recap_statuses, hidden_statuses, status_key
+from nyaatriggers.ui.recap_widgets import RecapDelegate, RecapIcons, status_name
 from nyaatriggers.ui.recap_browser import LogImportDialog, SavedRecapDialog
 
 
@@ -304,6 +304,21 @@ class DeathRecapTabMixin:
         return "\n".join(messages)
 
     def _update_recap_notice(self):
+        if self._recap_context is not None:
+            session, pull, number = self._recap_context
+            in_sessions = any(candidate is session for candidate in self._prog_sessions.sessions)
+            index = (next((i for i, candidate in enumerate(session["pulls"]) if candidate is pull), -1)
+                     if in_sessions else -1)
+            if index < 0:
+                self._show_recent_recaps()
+                return
+            if index + 1 != number:
+                number = index + 1
+                self._recap_context = (session, pull, number)
+                self._recap_scope.setText(_("{session} · Pull {number} · {zone}").format(
+                    session=session["name"], number=number, zone=session["zone"]))
+            self._recap_previous.setEnabled(index > 0)
+            self._recap_next.setEnabled(number < len(session["pulls"]))
         warning = self._recap_save_warning()
         messages = [warning] if warning else []
         if self._recap_read_errors:
@@ -311,7 +326,6 @@ class DeathRecapTabMixin:
                 error="\n".join(self._recap_read_errors[:3])))
         if self._recap_context is not None:
             session, pull, number = self._recap_context
-            self._recap_next.setEnabled(number < len(session["pulls"]))
             count = pull.get("recap_count")
             if count is None:
                 messages.append(_("This pull was recorded before saved death recaps were available."))
@@ -360,13 +374,7 @@ class DeathRecapTabMixin:
         layout.addWidget(listing)
         known = dict(self._recap_import.statuses) if self._recap_import is not None else {}
         for death in self._recap_records if self._recap_import is None else []:
-            for status in death["statuses"] + [s for e in death["events"]
-                                               for key in ("statuses", "source_statuses") for s in e.get(key, [])]:
-                known[status_key(status)] = status
-            for event in death["events"]:
-                if event.get("status_id"):
-                    status = {"id": event["status_id"], "name": event["name"]}
-                    known.setdefault(status_key(status), status)
+            collect_recap_statuses(known, death)
         for key in self._recap_hidden | DEFAULT_HIDDEN_STATUSES:
             metadata = self._recap_icons.catalog.get("Status", {}).get(key, {})
             known.setdefault(key, {"name": metadata.get("name", key.removeprefix("name:")),

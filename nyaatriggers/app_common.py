@@ -14,6 +14,8 @@ from PyQt6.QtGui import QTextBlockUserData
 from nyaatriggers import updater
 from nyaatriggers.paths import bundle_root, data_root
 from nyaatriggers.drop_log import log_drop
+from nyaatriggers.game_locale import resolve_zone_metadata as _resolve_zone_metadata
+from nyaatriggers.game_locale import zone_identity_changed, zone_names
 from nyaatriggers.locale_util import N_
 from nyaatriggers.umad_chains import canon_status_key as _canon_status
 
@@ -109,6 +111,15 @@ def persistence_warning(window, title, text, *, conflict=False):
             window._local_conflict_dialog = False
 
 
+def exit_warning(window, title, text):
+    # A modal warning can dispatch queued exit actions before it returns.
+    window._exit_warning_open = True
+    try:
+        QMessageBox.warning(window, title, text)
+    finally:
+        window._exit_warning_open = False
+
+
 @contextmanager
 def defer_persistence_warnings(window):
     if getattr(window, "_deferred_persistence_warnings", None) is not None:
@@ -124,8 +135,16 @@ def defer_persistence_warnings(window):
             persistence_warning(window, title, text, conflict=conflict)
 
 
-def _atomic_write_json(path: "Path", data, *, indent: "int | None" = None) -> None:
-    _atomic_write_bytes(path, json.dumps(data, indent=indent, ensure_ascii=False).encode("utf-8"))
+def _json_bytes(data, *, indent: int | None = None, max_bytes: int | None = None) -> bytes:
+    payload = json.dumps(data, indent=indent, ensure_ascii=False).encode("utf-8")
+    if max_bytes is not None and len(payload) > max_bytes:
+        raise ValueError(f"JSON exceeds {max_bytes:,} bytes")
+    return payload
+
+
+def _atomic_write_json(path: "Path", data, *, indent: int | None = None,
+                       max_bytes: int | None = None) -> None:
+    _atomic_write_bytes(path, _json_bytes(data, indent=indent, max_bytes=max_bytes))
 
 
 def _atomic_write_bytes(path: "Path", payload: bytes) -> None:
@@ -219,9 +238,16 @@ def _hex_id(value: str) -> int:
         return 0
 
 
+_BAD_FIGHT_TAG_RE = re.compile(r'[\x00-\x1f<>:"/\\|?*]')
+_RESERVED_WIN_NAME_RE = re.compile(r"(?i)^(?:CON|CONIN\$|CONOUT\$|PRN|AUX|NUL|COM[0-9¹²³]|LPT[0-9¹²³])$")
+
+
 def _bare_fight_tag(tag: str) -> str:
-    """Normalize fight tags and reject path traversal."""
-    if "/" in tag or "\\" in tag or ".." in tag:
+    """Normalize fight tags and reject path traversal and invalid Windows filenames."""
+    if (not isinstance(tag, str) or not tag.strip() or tag != tag.strip()
+            or tag == "." or ".." in tag or tag.endswith(".")
+            or _BAD_FIGHT_TAG_RE.search(tag)
+            or _RESERVED_WIN_NAME_RE.match(tag.split(".", 1)[0].rstrip(" "))):
         return ""
     return tag
 
@@ -229,20 +255,24 @@ def _bare_fight_tag(tag: str) -> str:
 _zone_names_cache: "dict | None" = None
 
 
-def canonical_zone_name(zone_id: int) -> str:
-    """Return the English zone name, or an empty string if unavailable."""
+def _zone_names():
     global _zone_names_cache
     if _zone_names_cache is None:
-        try:
-            data = json.loads(ZONE_NAMES_FILE.read_text(encoding="utf-8"))
-            _zone_names_cache = {str(k): v for k, v in data.items()
-                                 if isinstance(v, str)} if isinstance(data, dict) else {}
-        except (OSError, ValueError, AttributeError, RecursionError):
-            _zone_names_cache = {}
+        _zone_names_cache = zone_names(ZONE_NAMES_FILE)
+    return _zone_names_cache
+
+
+def canonical_zone_name(zone_id: int) -> str:
+    """Return the English zone name, or an empty string if unavailable."""
     try:
-        return _zone_names_cache.get(str(int(zone_id)), "")
+        return _zone_names().get(str(int(zone_id)), "")
     except (TypeError, ValueError):
         return ""
+
+
+def resolve_zone_metadata(previous_id: int, previous_name: str, zone_id: int,
+                          name: str) -> tuple[int, str]:
+    return _resolve_zone_metadata(previous_id, previous_name, zone_id, name, _zone_names())
 
 
 _cactbot_tl_cache: "dict | None" = None
@@ -419,12 +449,11 @@ _PIPER_VOICES_URL = "https://rhasspy.github.io/piper-samples/"
 
 DEFAULT_TELESTO_URI = "http://localhost:45678/"
 
-# Compound statuses require both effects on one player and defer to the chain controller.
+# Both effects must be on one player. Enabled UMAD controllers take priority for their statuses.
 # UMAD preset rules start unassigned. Status evidence is in docs/UMAD-DEBUFFS.md.
 _UMAD_FIGHT_TAG = "UMAD"
 _UMAD_FIGHT_TAG_CF = _UMAD_FIGHT_TAG.casefold()
 _UMAD_AUTOMARK_PRESET: "list[tuple[str, str]]" = [
-    # Distinguish Accretion carriers by their line order status.
     ("644+BBC", "Accretion (1st in Line) - cleansed first"),
     ("644+BBD", "Accretion (2nd in Line) - cleansed second"),
     # Use real wounds 15A5 and 15A6, excluding fake variants 1317 and 1318.
@@ -513,7 +542,7 @@ _TREE_FIGHTS = {fight for _cat, _exps in _FIGHT_TREE
                 for _exp, _fights in _exps for fight in _fights}
 
 
-# Keep real names such as Dead or Face. Hex placeholders need a digit and four characters.
+# Unprefixed hex needs a digit and at least four characters so names like Face survive.
 _UNKNOWN_NAME_RE = re.compile(r"^\s*unknown_[0-9a-f]+\s*$", re.IGNORECASE)
 _BARE_HEX_RE     = re.compile(r"^\s*(0x[0-9a-f]+|(?=[0-9a-f]*[0-9])[0-9a-f]{4,})\s*$", re.IGNORECASE)
 # These Dancing Mad basic attacks have no name in the game data.
@@ -537,7 +566,7 @@ def _clean_ability_name(raw: str, fallback: str = "New Trigger") -> str:
 
 def _prefill_name_tts(raw_name: str, source: str = "", target: str = "",
                       me: str = "") -> tuple[str, str]:
-    """Qualify distinct targets, omitting self casts and missing targets."""
+    """Use 'on you' for the local player and qualify other distinct targets."""
     name = _clean_ability_name(raw_name)
     tgt  = (target or "").strip()
     src  = (source or "").strip()

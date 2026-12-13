@@ -17,6 +17,7 @@ from nyaatriggers.triggernometry_editor import (
     PackDocument, normalized_id, parse_xml, prepared_packs, trigger_entries,
     script_trigger_references, validate_native, validate_pack, xml_bytes,
 )
+from nyaatriggers.ui.settings_tab import _settings_bytes
 from nyaatriggers.ui.triggernometry_editor import speech_rows
 
 
@@ -249,7 +250,8 @@ class TriggerConversionMixin:
         if getattr(self, "_settings_backup_pending", False):
             raise ValueError(_("Repair the unreadable settings file before moving triggers."))
         disabled = {engine: set(ids) for engine, ids in self._engine_disabled.items()}
-        old_native_rows = [row for row in self._engine_inventory if row.get("source") == "triggernometry"]
+        old_native_rows = []
+        new_native_rows = []
         changes = {}
         local_payload = None
         if "local" in (source, target):
@@ -286,11 +288,13 @@ class TriggerConversionMixin:
             changes["triggevent"] = _Change(custom.CUSTOM_FILE, custom_before, after,
                                              lambda: custom.save_triggers(custom_rows))
         if source == "triggernometry":
+            old_native_rows = speech_rows(document.root)
             for _folder, trigger, parent in trigger_entries(document.root):
                 if normalized_id(trigger.get("Id")) == native_ident:
                     parent.remove(trigger)
                     break
             validate_pack(document.root)
+            new_native_rows = speech_rows(document.root)
             after = xml_bytes(document.root)
             validate_native(after)
             changes["triggernometry"] = _Change(document.path, document.original, after, document.save)
@@ -317,6 +321,7 @@ class TriggerConversionMixin:
             rows = speech_rows(destination)
             if not rows:
                 raise ValueError(_("The converted trigger has no speech action"))
+            new_native_rows = rows
             destination_key = "triggernometry:" + rows[0]["id"]
             if not portable.enabled:
                 disabled[target].update(row["id"] for row in rows)
@@ -336,7 +341,7 @@ class TriggerConversionMixin:
         for engine, ids in disabled.items():
             settings[engine + "_disabled_triggers"] = sorted(ids)
         settings_before = _read_optional(ac._SETTINGS_FILE)
-        settings_after = _json_bytes(settings)
+        settings_after = _settings_bytes(settings)
         settings_change = _Change(ac._SETTINGS_FILE, settings_before, settings_after,
                                   lambda: ac._atomic_write_bytes(ac._SETTINGS_FILE, settings_after))
         ordered = [changes[target], changes[source], settings_change]
@@ -358,10 +363,9 @@ class TriggerConversionMixin:
         if local_payload is not None:
             self._local_trigger_baseline = deepcopy(local_payload)
             self._triggers_mtime = ()
-        if custom_rows is not None:
-            self._custom_triggevent = custom_rows
         self._settings = settings
         self._trigger_display_edits = display_edits
+        previous_disabled = self._engine_disabled["triggevent"].copy()
         for engine, ids in disabled.items():
             self._engine_disabled[engine].clear()
             self._engine_disabled[engine].update(ids)
@@ -369,13 +373,10 @@ class TriggerConversionMixin:
                 edits = settings.get(engine + "_callout_edits", {})
                 setattr(self, "_" + engine + "_callout_edits", edits)
                 settings[engine + "_callout_edits"] = edits
-        if custom_source is not None and getattr(self, "_triggevent", None) is not None:
-            self._triggevent.cancel_speech([custom_source["id"]])
         if custom_rows is not None:
-            self._apply_engine_disabled("triggevent")
-            self._sync_custom_triggevent()
+            self._publish_custom_triggevent(custom_rows, previous_disabled=previous_disabled)
         if "triggernometry" in (source, target):
-            self._update_triggernometry_pack_inventory(old_native_rows, [], directory=packs_dir())
+            self._update_triggernometry_pack_inventory(old_native_rows, new_native_rows, directory=packs_dir())
             self._triggernometry_reload_pending = True
             self._apply_pending_triggernometry_packs()
         self._src_collapsed[{"local": "local", "triggevent": "engine", "triggernometry": "triggernometry"}[target]] = False

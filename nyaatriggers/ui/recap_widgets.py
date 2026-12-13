@@ -13,7 +13,7 @@ from PyQt6.QtWidgets import QStyle, QStyledItemDelegate, QStyleOptionViewItem, Q
 from nyaatriggers import app_common as ac
 from nyaatriggers.locale_util import _, active_locale, has_japanese
 from nyaatriggers.game_locale import localized_metadata
-from nyaatriggers.recap_filters import TARGETED_MITIGATION_STATUSES
+from nyaatriggers.recap_filters import TARGETED_MITIGATION_STATUSES, is_placeholder_status_name, status_key
 
 
 class RecapIcons(QObject):
@@ -201,15 +201,11 @@ class RecapIcons(QObject):
             reply.finished.connect(finished)
 
 
-def status_key(status):
-    return str(status["id"]) if status.get("id") else "name:" + status["name"]
-
-
 def status_name(status, metadata):
     name = status["name"]
     if active_locale() == "ja" and has_japanese(metadata.get("name", "")):
         return metadata["name"]
-    if not name or name.startswith(("Status ", "Unknown_", "_rsv_")):
+    if is_placeholder_status_name(name):
         catalog_name = metadata.get("name", "")
         if catalog_name and not catalog_name.startswith("_rsv_"):
             return catalog_name
@@ -298,7 +294,8 @@ class RecapDelegate(QStyledItemDelegate):
         row = self._event(index)
         if index.column() == 2 and row.get("status_id"):
             metadata, _pixmap = self.icons.get("Status", row["status_id"], row.get("status_stacks", 0))
-            text = status_name({"name": row["name"]}, metadata)
+            raw_name = "" if row.get("kind") in ("dot", "hot") else row["name"]
+            text = status_name({"name": raw_name}, metadata) or index.data() or row["name"]
             if metadata.get("description"):
                 text += "\n" + metadata["description"]
             if row.get("status_duration") is not None:

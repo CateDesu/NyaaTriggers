@@ -7,8 +7,12 @@ from PyQt6.QtCore import QObject, QTimer, QUrl, pyqtSignal
 from PyQt6.QtNetwork import QAbstractSocket
 from PyQt6.QtWebSockets import QWebSocket
 
-from nyaatriggers.combatant_responses import CombatantResponses, extract_raw as _extract_raw, request_tag
+from nyaatriggers.combatant_responses import (
+    CombatantResponses, engine_frame, extract_raw as _extract_raw, request_tag,
+)
+from nyaatriggers.capture_replay import CaptureContext
 from nyaatriggers.diagnostics import record
+from nyaatriggers.locale_util import N_
 
 _SUBSCRIBE = json.dumps({"call": "subscribe", "events": [
     "LogLine", "CombatData", "ChangePrimaryPlayer", "ChangeZone", "PartyChanged",
@@ -18,6 +22,7 @@ _SUBSCRIBE = json.dumps({"call": "subscribe", "events": [
 _MAX_WS_MESSAGE = 4 << 20
 _PING_INTERVAL_MS = 15000
 _PONG_TIMEOUT_MS = 10000
+_CLOSE_TIMEOUT_MS = 2000
 
 
 class WSClient(QObject):
@@ -27,7 +32,7 @@ class WSClient(QObject):
     zone_changed = pyqtSignal(int, str)     # zoneId and zoneName from ChangeZone
     primary_player = pyqtSignal(int, str)   # charID and charName from ChangePrimaryPlayer
     raw_message = pyqtSignal(str)       # every raw WS text message for recordings
-    engine_message = pyqtSignal(str)    # accepted replies with native response tags
+    engine_message = pyqtSignal(str)    # engine feed with normalized log lines and response tags
     status_changed = pyqtSignal(bool, str)  # connected and message
     in_combat = pyqtSignal(bool, bool)
 
@@ -42,6 +47,7 @@ class WSClient(QObject):
         self._state_cache: dict = {}
         self._combatant_sequence = 0
         self._combatant_responses = CombatantResponses()
+        self._capture_context = CaptureContext(self._combatant_responses)
         self._diag_frames = 0
         self._diag_bytes = 0
         self._diag_log_lines = 0
@@ -80,12 +86,25 @@ class WSClient(QObject):
         self._refresh_timer.timeout.connect(self._flush_combatant_requests)
 
     def connect_to(self, url: str) -> None:
-        if url:
-            scheme = QUrl(url).scheme().lower()
-            if scheme not in ("ws", "wss"):
-                self.status_changed.emit(
-                    False, "Connect URL must start with ws:// or wss://")
-                return
+        if not url:
+            self._url = ""
+            idle = self._ws.state() == QAbstractSocket.SocketState.UnconnectedState
+            self._error_reported = False
+            self.disconnect_from()
+            if idle:
+                self.status_changed.emit(False, N_("Disconnected"))
+            return
+        parsed = QUrl(url)
+        error = ""
+        if parsed.scheme().lower() not in ("ws", "wss"):
+            error = N_("Connect URL must start with ws:// or wss://")
+        elif not parsed.isValid() or not parsed.host():
+            error = N_("Invalid WebSocket URL")
+        if error:
+            self._url = ""
+            self.disconnect_from()
+            self.status_changed.emit(False, error)
+            return
         self._url = url
         self._auto_reconnect = True
         self._reconnect_timer.stop()
@@ -97,13 +116,25 @@ class WSClient(QObject):
             self._reopen_on_disconnect = False
             self._stop_heartbeat()
             self._ws.abort()
+            self._reconnect_timer.stop()
+            self._reconnect_delay = 5000
             self._open()
             return
         if state != QAbstractSocket.SocketState.UnconnectedState:
-            # Wait for close so its callback cannot abort a new connection.
-            self._reopen_on_disconnect = True
             self._stop_heartbeat()
+            if self._reopen_on_disconnect or state == QAbstractSocket.SocketState.ClosingState:
+                # Abort a stalled close instead of waiting on an unresponsive peer.
+                self._reopen_on_disconnect = False
+                self._ws.abort()
+                self._reconnect_timer.stop()
+                self._reconnect_delay = 5000
+                self._open()
+                return
+            # Wait briefly for close so its callback cannot abort a new connection.
+            self._reopen_on_disconnect = True
             self._ws.close()
+            if self._reopen_on_disconnect and self._ws.state() != QAbstractSocket.SocketState.UnconnectedState:
+                self._reconnect_timer.start(_CLOSE_TIMEOUT_MS)
             return
         self._open()
 
@@ -121,10 +152,21 @@ class WSClient(QObject):
         # Ignore stale reconnect timers while a socket is connected or connecting.
         state = self._ws.state()
         if state == QAbstractSocket.SocketState.ConnectedState:
-            return
-        if state == QAbstractSocket.SocketState.ConnectingState:
-            # Abort an expired handshake before starting another.
+            if not self._reopen_on_disconnect:
+                return
+            self._reopen_on_disconnect = False
             self._ws.abort()
+            self._reconnect_timer.stop()
+            self._reconnect_delay = 5000
+        elif state in (QAbstractSocket.SocketState.HostLookupState,
+                       QAbstractSocket.SocketState.ConnectingState,
+                       QAbstractSocket.SocketState.ClosingState):
+            # Abort an expired handshake or stalled close without double-backing off.
+            delay = 5000 if state == QAbstractSocket.SocketState.ClosingState else self._reconnect_delay
+            self._reopen_on_disconnect = False
+            self._ws.abort()
+            self._reconnect_timer.stop()
+            self._reconnect_delay = delay
         self._ws.open(QUrl(self._url))
         record("ws_state", state="connecting")
         self._schedule_reconnect()
@@ -136,7 +178,7 @@ class WSClient(QObject):
         self._error_reported = False
         self._pending_ping = None
         self._heartbeat_timer.start(_PING_INTERVAL_MS)
-        self.status_changed.emit(True, "Connected")
+        self.status_changed.emit(True, N_("Connected"))
         self._ws.sendTextMessage(_SUBSCRIBE)
         if self._poll_enabled or self._engine_poll_enabled:
             self._request_combatants()
@@ -154,12 +196,14 @@ class WSClient(QObject):
         self._party_types = {}
         self._state_cache.clear()
         self._combatant_responses.reset(self._combatant_sequence)
+        self._capture_context.reset()
         if self._error_reported:
             self._error_reported = False
         else:
-            self.status_changed.emit(False, "Disconnected")
+            self.status_changed.emit(False, N_("Disconnected"))
         if self._reopen_on_disconnect:
             self._reopen_on_disconnect = False
+            self._reconnect_timer.stop()
             self._open()
         self._schedule_reconnect()
 
@@ -175,7 +219,7 @@ class WSClient(QObject):
             record("ws_state", state="heartbeat_timeout")
             self._stop_heartbeat()
             self._error_reported = True
-            self.status_changed.emit(False, "Connection timed out")
+            self.status_changed.emit(False, N_("Connection timed out"))
             self._ws.abort()
             self._schedule_reconnect()
             return
@@ -251,6 +295,9 @@ class WSClient(QObject):
             self.engine_message.emit(msg)
         self._request_combatants()
 
+    def capture_context(self):
+        return self._capture_context, self._combatant_sequence
+
     def state_snapshot(self) -> tuple[str, ...]:
         return tuple(self._state_cache[key] for key in
                      ("changeprimaryplayer", "changezone", "partychanged", "incombat")
@@ -276,11 +323,12 @@ class WSClient(QObject):
         try:
             data = json.loads(msg)
         except (ValueError, RecursionError):
-            self._combatant_responses.observe_raw(msg.strip(), self._combatant_sequence)
-            self.engine_message.emit(msg)
             raw = msg.strip()
+            self._combatant_responses.observe_raw(raw, self._combatant_sequence)
+            repeated_zone = self._capture_context.observe(None, raw)
+            self.engine_message.emit(engine_frame(msg, None, raw=raw))
             if raw:
-                self._emit_log_line(raw)
+                self._emit_log_line(raw, repeated_zone=repeated_zone)
             return
 
         if not isinstance(data, dict):
@@ -290,16 +338,25 @@ class WSClient(QObject):
                 self._emit_log_line(raw)
             return
 
+        if "nyaa_cmd" in data:
+            self._diag_rejected += 1
+            return
+
+        raw = _extract_raw(data)
         accepted = self._combatant_responses.accept(data, self._combatant_sequence)
+        repeated_zone = self._capture_context.observe(accepted, raw, self._combatant_sequence)
         if accepted is None:
             self._diag_rejected += 1
             return
-        self.engine_message.emit(msg if accepted is data else json.dumps(accepted))
+        frame = msg if accepted is data else json.dumps(accepted)
         data = accepted
         mtype = str(data.get("type", "")).lower()
+        if mtype == "changezone":
+            frame = self._capture_context.zone_frame(frame, data)
+        self.engine_message.emit(engine_frame(frame, data, raw=raw))
 
         if mtype in ("changezone", "changeprimaryplayer", "partychanged", "incombat"):
-            self._state_cache[mtype] = msg
+            self._state_cache[mtype] = frame
 
         if mtype == "incombat":
             self.in_combat.emit(bool(data.get("inACTCombat")), bool(data.get("inGameCombat")))
@@ -349,14 +406,13 @@ class WSClient(QObject):
                 self.combatants.emit({"me": self._player_id, "list": _map_combatants(combs, self._party_types)})
             return
 
-        raw = _extract_raw(data)
         if raw:
-            self._emit_log_line(raw)
+            self._emit_log_line(raw, repeated_zone=repeated_zone)
 
-    def _emit_log_line(self, raw: str) -> None:
+    def _emit_log_line(self, raw: str, *, repeated_zone=False) -> None:
         self._diag_log_lines += 1
         fields = raw.split("|", 4)
-        if fields[0] == "01" and len(fields) > 3 and len(fields[2]) <= 8:
+        if fields[0] == "01" and not repeated_zone and len(fields) > 3 and len(fields[2]) <= 8:
             try:
                 zone_id = int(fields[2], 16)
             except ValueError:

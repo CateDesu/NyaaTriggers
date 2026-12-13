@@ -17,8 +17,61 @@ _FALLBACK_REASONS = {
     "No local log available for recovery": "no_local_log",
     "This engine build cannot read local pull history": "history_unsupported",
     "Current player or zone is invalid": "invalid_world_state",
+    "Live anchor changes player or zone": "world_boundary",
+    "Buffered state follows other live input": "interleaved_state",
     "": "state_only",
 }
+
+
+_STATE_KEYS = ("changeprimaryplayer", "changezone", "partychanged", "incombat")
+
+
+def _raw_log_state(raw):
+    fields = raw.split("|", 4)
+    if fields[0] == "01" and len(fields) > 3 and len(fields[2]) <= 8:
+        try:
+            zone_id = int(fields[2], 16)
+        except ValueError:
+            return None
+        if 0 <= zone_id <= 0xFFFFFFFF:
+            return ("changezone", json.dumps({
+                "type": "ChangeZone", "zoneID": zone_id, "zoneName": fields[3]}))
+    elif fields[0] == "02" and len(fields) > 3 and len(fields[2]) <= 8:
+        try:
+            player_id = int(fields[2], 16)
+        except ValueError:
+            return None
+        if 0x10000000 <= player_id < 0x11000000:
+            return ("changeprimaryplayer", json.dumps({
+                "type": "ChangePrimaryPlayer", "charID": player_id, "charName": fields[3]}))
+    return None
+
+
+def _state_entry(raw):
+    try:
+        data = json.loads(raw)
+    except (ValueError, RecursionError):
+        return _raw_log_state(raw.strip())
+    if not isinstance(data, dict) or "nyaa_cmd" in data:
+        return None
+    mtype = str(data.get("type", "")).lower()
+    if mtype in _STATE_KEYS:
+        return mtype, raw
+    line = _extract_raw(data)
+    return _raw_log_state(line) if line else None
+
+
+def _fold_state(initial, frames):
+    cache = {}
+    for raw in initial:
+        entry = _state_entry(raw)
+        if entry is not None:
+            cache[entry[0]] = entry[1]
+    for raw in frames:
+        entry = _state_entry(raw)
+        if entry is not None:
+            cache[entry[0]] = entry[1]
+    return tuple(cache[key] for key in _STATE_KEYS if key in cache)
 
 
 class TriggeventRecovery(QObject):
@@ -30,6 +83,7 @@ class TriggeventRecovery(QObject):
         self._generation = 0
         self._pending = []
         self._bytes = 0
+        self._submitted = 0
         self._ready = False
         self._loading = False
         self._live = False
@@ -41,12 +95,20 @@ class TriggeventRecovery(QObject):
         self._retry_delay_ms = _RESTART_DELAY_MS
         self._retry_generation = -1
         self._preserve_pending = False
+        self._retry_after_exit = False
+        self._queue_retry = None
+        self._deferred_progress = None
+        self._deferred_restart = None
         self._suspended = False
         self._last_diagnostic = None
         self._initial_state = ws.state_snapshot()
         self._retry_timer = QTimer(self)
         self._retry_timer.setSingleShot(True)
         self._retry_timer.timeout.connect(self._retry_engine)
+        self._queue_retry_timer = QTimer(self)
+        self._queue_retry_timer.setSingleShot(True)
+        self._queue_retry_timer.setInterval(100)
+        self._queue_retry_timer.timeout.connect(self._run_queue_retry)
         self._progress_timer = QTimer(self)
         self._progress_timer.setSingleShot(True)
         self._progress_timer.setInterval(_PROGRESS_TIMEOUT_MS)
@@ -63,14 +125,54 @@ class TriggeventRecovery(QObject):
         self._suspended = bool(suspended)
         if suspended:
             self._retry_timer.stop()
+            self._queue_retry_timer.stop()
             self._progress_timer.stop()
-        elif self._connected and (self._lost_connection or self._restart_on_connect):
-            self._connected = False
-            self._connection(True, "Connected")
+        elif self._connected and self._restart_on_connect and not self._retry_after_exit:
+            self._restart_connected_engine()
         else:
             self._schedule_retry()
+            if self._deferred_restart is not None:
+                deferred_gen, deferred_reason = self._deferred_restart
+                self._deferred_restart = None
+                if deferred_gen == self._generation and self.bridge.is_active():
+                    self._restart(deferred_gen, deferred_reason)
+                    return
             if self.bridge.is_active() and not self._live:
-                self._progress_timer.start()
+                if self._deferred_progress is not None and self._deferred_progress[0] == self._generation:
+                    generation, message = self._deferred_progress
+                    self._deferred_progress = None
+                    self._on_progress(message, generation)
+                    if self._live or not self.bridge.is_active():
+                        return
+                if self._queue_retry is not None and self._queue_retry[0] == self._generation:
+                    self._progress_timer.start()
+                    self._run_queue_retry()
+                elif self._ready and not self._loading:
+                    self._try_start()
+                    if not self._loading and not self._live:
+                        generation = self._generation
+                        QTimer.singleShot(
+                            1500,
+                            lambda: self._try_start(True) if generation == self._generation else None,
+                        )
+                elif not self._progress_timer.isActive():
+                    self._progress_timer.start()
+
+    def _run_queue_retry(self, generation=None) -> None:
+        self._queue_retry_timer.stop()
+        if self._suspended:
+            return
+        pending = self._queue_retry
+        target = self._generation if generation is None else generation
+        if pending is None or target != self._generation or pending[0] != self._generation:
+            return
+        self._queue_retry = None
+        pending[1]()
+
+    def request_restart_on_connect(self) -> None:
+        if not self.bridge.is_active():
+            self._restart_on_connect = True
+            self._retry_after_exit = False
 
     def _diagnostic(self, state, reason, generation=None):
         generation = self._generation if generation is None else generation
@@ -93,25 +195,40 @@ class TriggeventRecovery(QObject):
             self._diagnostic("stopped", "disconnect" if self._lost_connection else
                              "requested" if _message == "Off" else "engine_exit", generation)
             self._progress_timer.stop()
+            self._queue_retry_timer.stop()
+            self._queue_retry = None
+            self._deferred_progress = None
+            self._deferred_restart = None
             self._ready = self._loading = self._live = self._ending = False
             if _message != "Off":
                 self._restart_on_connect = True
+                self._retry_after_exit = True
                 self._schedule_retry()
             elif not self._lost_connection:
                 self._restart_on_connect = False
+                self._retry_after_exit = False
                 self._retry_timer.stop()
+            else:
+                self._retry_after_exit = False
         if active and generation != self._generation:
+            retrying = self._retry_after_exit and self._connected and not self._lost_connection
             self._retry_timer.stop()
+            self._queue_retry_timer.stop()
             self._progress_timer.stop()
             self._restart_on_connect = False
+            self._retry_after_exit = False
+            self._queue_retry = None
+            self._deferred_progress = None
+            self._deferred_restart = None
             self._generation = generation
-            if not self._preserve_pending:
+            if not self._preserve_pending and not retrying:
                 self._pending = []
                 self._bytes = 0
                 self._initial_state = self.ws.state_snapshot()
             self._ready = self._loading = self._live = False
             self._ending = False
             self._checkpoint = 0
+            self._submitted = 0
             self._diagnostic("starting", "engine_start")
             if not self._suspended:
                 self._progress_timer.start()
@@ -119,10 +236,10 @@ class TriggeventRecovery(QObject):
     def _schedule_retry(self):
         if (not self._suspended and self._connected and not self._lost_connection
                 and self._restart_on_connect
-                and not self.bridge.is_active() and not self._retry_timer.isActive()):
+                and not self.bridge.is_active()):
             self._retry_generation = self.bridge.generation()
-            self._retry_timer.start(self._retry_delay_ms)
-            self._retry_delay_ms = min(self._retry_delay_ms * 2, _MAX_RESTART_DELAY_MS)
+            if not self._retry_timer.isActive():
+                self._retry_timer.start(self._retry_delay_ms)
 
     def _retry_engine(self):
         if (self._suspended or not self._connected or self._lost_connection
@@ -130,6 +247,10 @@ class TriggeventRecovery(QObject):
                 or self._retry_generation != self.bridge.generation() or self.bridge.is_active()):
             return
         self._diagnostic("restart", "engine_exit")
+        self._retry_delay_ms = min(self._retry_delay_ms * 2, _MAX_RESTART_DELAY_MS)
+        self._start_with_pending()
+
+    def _start_with_pending(self):
         self._preserve_pending = True
         try:
             self.bridge.start()
@@ -137,12 +258,18 @@ class TriggeventRecovery(QObject):
             self._preserve_pending = False
 
     def _restart(self, generation, reason="feed_overflow"):
-        if self._suspended or generation != self._generation or generation != self.bridge.generation():
+        if generation != self._generation or generation != self.bridge.generation():
             return
+        if self._suspended:
+            if self.bridge.is_active():
+                self._deferred_restart = (generation, reason)
+            return
+        self._deferred_restart = None
         self._progress_timer.stop()
         if self.bridge.is_active():
             self._diagnostic("restart", reason)
-            self._preserve_pending = reason == "progress_timeout"
+            # A full queue leaves its entire batch unacknowledged.
+            self._preserve_pending = reason == "buffer_overflow" or not self._live
             try:
                 self.bridge.stop()
                 self.bridge.start()
@@ -162,7 +289,12 @@ class TriggeventRecovery(QObject):
         self._diagnostic("connected" if connected else "disconnected", "connection")
         if not connected:
             self._lost_connection = True
+            self._retry_after_exit = False
+            self._queue_retry = None
+            self._deferred_progress = None
+            self._deferred_restart = None
             self._retry_timer.stop()
+            self._queue_retry_timer.stop()
             self._progress_timer.stop()
             if self.bridge.is_active():
                 self._restart_on_connect = True
@@ -170,19 +302,22 @@ class TriggeventRecovery(QObject):
         elif not was_connected and (self._lost_connection or self._loading or self._live
                                     or self._restart_on_connect):
             self._retry_timer.stop()
-            if self._suspended:
-                self._restart_on_connect = self._restart_on_connect or self.bridge.is_active()
-                return
+            # Start the new feed's buffer before its first engine launch can fail or be deferred.
+            self._initial_state = self.ws.state_snapshot()
+            self._pending = []
+            self._bytes = 0
             self._lost_connection = False
-            restart = self._restart_on_connect
-            self._restart_on_connect = False
+            self._retry_after_exit = False
             if self.bridge.is_active():
-                # A new engine avoids mixing a missed pull with old pending waits.
                 self.bridge.stop()
-                restart = True
-            if restart:
-                self._diagnostic("restart", "reconnect")
-                self.bridge.start()
+                self._restart_on_connect = True
+            if self._restart_on_connect and not self._suspended:
+                self._restart_connected_engine()
+
+    def _restart_connected_engine(self):
+        self._restart_on_connect = False
+        self._diagnostic("restart", "reconnect")
+        self._start_with_pending()
 
     def _on_ready(self, generation):
         if (generation != self._generation or generation != self.bridge.generation()
@@ -196,32 +331,56 @@ class TriggeventRecovery(QObject):
         QTimer.singleShot(1500, lambda: self._try_start(True) if generation == self._generation else None)
 
     def feed(self, raw):
-        if self._live or self._ending:
+        if self._live:
             generation = self._generation
-            initial = self.ws.state_snapshot() if self._live else None
+            initial = self.ws.state_snapshot()
             queued = self.bridge.feed(raw)
             if queued is not False and generation == self._generation:
                 return
             if generation == self._generation:
-                if initial is not None:
-                    self._initial_state = initial
-                self._live = self._ending = False
+                self._initial_state = initial
+                self._live = False
         size = sys.getsizeof(raw)
-        if self._bytes + size > _MAX_PENDING_BYTES:
+        overflow = self._bytes + size > _MAX_PENDING_BYTES
+        if overflow:
             _log("recovery: feed buffer exceeded its limit")
             self._diagnostic("buffer_overflow", "buffer_overflow")
-            if self.bridge.is_active() and not self._suspended:
-                self._diagnostic("restart", "buffer_overflow")
-            self._pending = []
-            self._bytes = 0
-            if self.bridge.is_active() and not self._suspended:
-                self.bridge.stop()
-                self.bridge.start()
-            if size > _MAX_PENDING_BYTES:
+            self._advance_seed(len(self._pending))
+            self._ending = False
+        if size > _MAX_PENDING_BYTES:
+            self._initial_state = _fold_state(self._initial_state, (raw,))
+        else:
+            self._pending.append(raw)
+            self._bytes += size
+        if self._ending:
+            generation = self._generation
+            queued = self.bridge.feed(raw)
+            if queued is not False or generation != self._generation:
                 return
-        self._pending.append(raw)
-        self._bytes += size
+            self._ending = False
+        if (self._generation and not self._restart_on_connect and not self.bridge.is_active()
+                and self._generation == self.bridge.generation()):
+            # The reader can exit before Qt delivers its status. Keep this feed for a manual retry too.
+            self._retry_after_exit = True
+        if overflow:
+            self._restart(self._generation, "buffer_overflow")
+            return
         self._try_start()
+
+    def _advance_seed(self, count):
+        # Queued input stays in order until the engine acknowledges its checkpoint.
+        acknowledged = self._pending[:count]
+        self._initial_state = _fold_state(self._initial_state, acknowledged)
+        self._pending = self._pending[count:]
+        self._bytes -= sum(map(sys.getsizeof, acknowledged))
+        self._submitted = 0
+
+    def _anchor_index_and_line(self):
+        for idx, raw in enumerate(self._pending):
+            line = self._log_line(raw)
+            if line:
+                return idx, line
+        return len(self._pending), None
 
     def _try_start(self, allow_empty=False):
         if (self._suspended or not self._ready or self._loading or self._live or self._lost_connection
@@ -230,20 +389,11 @@ class TriggeventRecovery(QObject):
         if not self.bridge.supports_recovery():
             self._finish(self._generation, None, "This engine build does not support pull recovery")
             return
-        state = {}
-        for raw in self.ws.state_snapshot():
-            data = json.loads(raw)
-            state[str(data.get("type", "")).lower()] = data
-        anchor = next((line for raw in self._pending
-                       if (line := self._log_line(raw))), None)
+        anchor_idx, anchor = self._anchor_index_and_line()
         if not anchor and not allow_empty:
-            return
-        if not allow_empty and not {"changezone", "changeprimaryplayer"} <= state.keys():
             return
         self._loading = True
         generation = self._generation
-        zone = state.get("changezone", {}).get("zoneID", 0)
-        player = state.get("changeprimaryplayer", {}).get("charID", 0)
         folder = self.log_folder()
         if not folder or not anchor:
             self._finish(generation, None, "No local log available for recovery")
@@ -252,11 +402,36 @@ class TriggeventRecovery(QObject):
         if not self.bridge.supports_local_history():
             self._finish(generation, None, "This engine build cannot read local pull history")
             return
+        state = {}
+        for raw in _fold_state(self._initial_state, self._pending[:anchor_idx]):
+            data = json.loads(raw)
+            state[str(data.get("type", "")).lower()] = data
+        zone_state = state.get("changezone", {})
+        zone = zone_state.get("zoneID")
+        if zone is None:
+            zone = zone_state.get("zoneId")
+        player_state = state.get("changeprimaryplayer", {})
+        player = player_state.get("charID")
+        if player is None:
+            player = player_state.get("charId")
         try:
+            if not all(isinstance(value, (int, str)) and not isinstance(value, bool)
+                       for value in (zone, player)):
+                raise ValueError
             zone, player = int(zone), int(player)
+            if not (0 < zone <= 0xFFFFFFFF and 0 <= player <= 0xFFFFFFFF):
+                raise ValueError
         except (TypeError, ValueError, OverflowError):
             self._finish(generation, None, "Current player or zone is invalid")
             return
+        # The local scan stops before the anchor, so a world change there still selects the old pull.
+        boundary = _raw_log_state(anchor)
+        if boundary is not None:
+            boundary_key, boundary_raw = boundary
+            id_key, current_id = ("zoneID", zone) if boundary_key == "changezone" else ("charID", player)
+            if json.loads(boundary_raw)[id_key] != current_id:
+                self._finish(generation, None, "Live anchor changes player or zone")
+                return
         self._finish(generation, {"folder": str(folder), "anchor": anchor,
                                   "zone": zone, "player": player}, "")
 
@@ -272,14 +447,29 @@ class TriggeventRecovery(QObject):
         if (self._suspended or generation != self._generation or generation != self.bridge.generation()
                 or self._live or self._lost_connection or not self.bridge.is_active()):
             return
+        anchor_idx, anchor = self._anchor_index_and_line()
+        initial = self._initial_state
+        replay_pending = self._pending
+        if history:
+            # The engine applies the seed before local history, so it must be a contiguous prefix.
+            seed_count = 0
+            for idx, raw in enumerate(self._pending[:anchor_idx]):
+                if _state_entry(raw) is None:
+                    continue
+                if idx != seed_count:
+                    history = None
+                    reason = "Buffered state follows other live input"
+                    break
+                seed_count += 1
+            if history:
+                initial = (*initial, *self._pending[:seed_count])
+                replay_pending = self._pending[seed_count:]
         if not self._progress_timer.isActive():
             self._diagnostic("restoring" if history else "fallback",
                              "history_restore" if history else _FALLBACK_REASONS.get(reason, "unknown"))
             self._progress_timer.start()
-        # State seeds go first. Later changes retain their original feed order.
-        initial = self.ws.state_snapshot() if history else self._initial_state
-        frames = list(initial) + self._pending
-        first_log = next((line for raw in frames if (line := self._log_line(raw))), None)
+        frames = list(initial) + replay_pending
+        first_log = anchor or next((line for raw in frames if (line := self._log_line(raw))), None)
         try:
             start = datetime.fromisoformat(first_log.split("|", 2)[1]) if first_log else datetime.now(timezone.utc)
         except (ValueError, IndexError):
@@ -288,7 +478,7 @@ class TriggeventRecovery(QObject):
             timestamp = start.astimezone(timezone.utc).isoformat()
             checkpoint = 1 if self.bridge.supports_catchup() else None
             if history:
-                queued = self.bridge.recover(self._pending, timestamp, history=history, state=initial,
+                queued = self.bridge.recover(replay_pending, timestamp, history=history, state=initial,
                                              checkpoint=checkpoint)
             else:
                 queued = self.bridge.recover(frames, timestamp, checkpoint=checkpoint)
@@ -296,32 +486,42 @@ class TriggeventRecovery(QObject):
                 _log("recovery: waiting for space in the engine feed queue")
                 self._diagnostic("queue_wait", "queue_full")
                 self._loading = True
-                QTimer.singleShot(100, lambda: self._finish(generation, history, reason))
+                self._queue_retry = (generation, lambda: self._finish(generation, history, reason))
+                self._queue_retry_timer.start()
                 return
+            self._queue_retry = None
+            self._queue_retry_timer.stop()
             self._checkpoint = checkpoint or 0
         else:
-            for raw in list(initial) + self._pending:
-                self.bridge.feed(raw)
-                if generation != self.bridge.generation():
+            for raw in frames:
+                queued = self.bridge.feed(raw)
+                if queued is False or generation != self.bridge.generation():
                     return
-        self._pending = []
-        self._bytes = 0
         self._loading = True
         self._live = not self.bridge.supports_catchup()
         if self._live:
+            self._advance_seed(len(self._pending))
             self._progress_timer.stop()
             self._retry_delay_ms = _RESTART_DELAY_MS
             self._diagnostic("live", "catchup_unsupported")
+        else:
+            self._submitted = len(self._pending)
         _log("recovery: requested engine history restore" if history else f"recovery: current state only, {reason}")
         self.ws.request_combatants_once()
 
     def _on_progress(self, message, generation):
-        if (self._suspended or generation != self._generation or generation != self.bridge.generation()
+        if (generation != self._generation or generation != self.bridge.generation()
                 or not self._loading or self._live or self._lost_connection
                 or not self.bridge.is_active()
-                or message.get("checkpoint") != self._checkpoint):
+                or type(message.get("checkpoint")) is not int
+                or message["checkpoint"] != self._checkpoint):
             return
+        if self._suspended:
+            self._deferred_progress = (generation, message)
+            return
+        self._deferred_progress = None
         if message.get("t") == "recovered" and self._ending:
+            self._advance_seed(len(self._pending))
             self._progress_timer.stop()
             self._retry_delay_ms = _RESTART_DELAY_MS
             self._live = True
@@ -330,6 +530,7 @@ class TriggeventRecovery(QObject):
             _log(f"recovery: {message.get('status', 'unknown')}, "
                  f"skipped {message.get('skipped', 0)}, {message.get('reason', '')}")
         elif message.get("t") == "recovery_checkpoint" and not self._ending:
+            self._advance_seed(self._submitted)
             self._progress_timer.start()
             self._flush_pending(generation, self._checkpoint)
 
@@ -342,11 +543,13 @@ class TriggeventRecovery(QObject):
         checkpoint = self._checkpoint + 1
         if not self.bridge.catch_up(self._pending, checkpoint, finish=finish):
             self._diagnostic("queue_wait", "queue_full")
-            QTimer.singleShot(100, lambda: self._flush_pending(generation, acknowledged))
+            self._queue_retry = (generation, lambda: self._flush_pending(generation, acknowledged))
+            self._queue_retry_timer.start()
             return
+        self._queue_retry = None
+        self._queue_retry_timer.stop()
         self._diagnostic("ending" if finish else "catchup", "checkpoint")
-        self._pending = []
-        self._bytes = 0
+        self._submitted = len(self._pending)
         self._checkpoint = checkpoint
         self._ending = finish
         self._progress_timer.start()

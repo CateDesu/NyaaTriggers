@@ -245,7 +245,7 @@ final class EngineDiagnostics {
                 if (frameClass == null || frames.size() >= 24) continue;
                 boolean declared = Arrays.stream(frameClass.getDeclaredMethods())
                         .anyMatch(method -> method.getName().equals(frame.getMethodName()));
-                if (declared || frame.getMethodName().equals("<init>")) {
+                if (declared || frame.getMethodName().equals("<init>") || frame.getMethodName().equals("<clinit>")) {
                     frames.add(Map.of("class", frameClass.getName(), "method", frame.getMethodName(),
                             "line", frame.getLineNumber()));
                 }

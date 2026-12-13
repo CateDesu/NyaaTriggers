@@ -17,6 +17,7 @@ import gg.xp.xivsupport.events.ACTLogLineEvent;
 import gg.xp.xivsupport.events.actlines.events.AbilityCastStart;
 import gg.xp.xivsupport.events.actlines.events.AbilityUsedEvent;
 import gg.xp.xivsupport.events.actlines.events.BuffApplied;
+import gg.xp.xivsupport.events.actlines.events.RawPlayerChangeEvent;
 import gg.xp.xivsupport.events.actlines.events.WipeEvent;
 import gg.xp.xivsupport.events.actlines.events.ZoneChangeEvent;
 import gg.xp.xivsupport.events.actlines.events.actorcontrol.DutyCommenceEvent;
@@ -28,6 +29,8 @@ import gg.xp.xivsupport.events.ws.ActWsRawMsg;
 import gg.xp.xivsupport.events.state.RefreshCombatantsRequest;
 import gg.xp.xivsupport.events.state.RefreshSpecificCombatantsRequest;
 import gg.xp.xivsupport.events.state.XivState;
+import gg.xp.xivsupport.models.XivEntity;
+import gg.xp.xivsupport.models.XivZone;
 import gg.xp.xivsupport.events.state.combatstate.StatusEffectRepository;
 import gg.xp.xivsupport.replay.PullRecovery;
 import gg.xp.xivsupport.replay.RecoveryClock;
@@ -191,6 +194,27 @@ public final class TriggeventCore {
         }
     }
 
+    // The import parsers already handle these lines during history and catch-up.
+    private static void applyLiveWorldState(EventContext context, ACTLogLineEvent event, XivState state) {
+        int kind = event.getLineNumber();
+        if (kind != 1 && kind != 2) return;
+        String[] fields = event.getRawFields();
+        if (fields.length < 4 || fields[2].length() > 8) return;
+        final long id;
+        try {
+            id = Long.parseLong(fields[2], 16);
+        }
+        catch (NumberFormatException ignored) {
+            return;
+        }
+        if (kind == 1 && id >= 0 && !state.zoneIs(id)) {
+            context.accept(new ZoneChangeEvent(new XivZone(id, fields[3])));
+        }
+        else if (kind == 2 && id >= 0x10000000L && id < 0x11000000L) {
+            context.accept(new RawPlayerChangeEvent(new XivEntity(id, fields[3])));
+        }
+    }
+
     // Bootstrap without a live ACT connection or writes to user settings.
     private static MutablePicoContainer bootEngine() throws Exception {
         final Method requiredComponents = XivMain.class.getDeclaredMethod("requiredComponents");
@@ -210,11 +234,12 @@ public final class TriggeventCore {
         pico.getComponent(AutoHandlerConfig.class).setNotLive(true);
 
         // Live source enables Telesto and party polling without opening an ACT WebSocket.
-        pico.getComponent(PrimaryLogSource.class).setLogSource(KnownLogSource.WEBSOCKET_LIVE);
+        final PrimaryLogSource source = pico.getComponent(PrimaryLogSource.class);
+        source.setLogSource(KnownLogSource.WEBSOCKET_LIVE);
 
         final EventDistributor dist = pico.getComponent(EventDistributor.class);
         RECOVERY = new PullRecovery(clock, queue, pico.getComponent(EventMaster.class),
-                pico.getComponent(PrimaryLogSource.class));
+                source);
         dist.registerHandler(RECOVERY);
         MASTER = pico.getComponent(EventMaster.class);
         diagnostics = new EngineDiagnostics(RECOVERY,
@@ -241,7 +266,13 @@ public final class TriggeventCore {
 
         dist.acceptEvent(new InitEvent());                 // Runs startup Groovy scripts.
         calloutProcessor = pico.getComponent(CalloutProcessor.class);
-        dist.registerHandler(BaseEvent.class, new CustomTriggers(pico.getComponent(XivState.class),
+        final XivState state = pico.getComponent(XivState.class);
+        dist.registerHandler(ACTLogLineEvent.class, (c, e) -> {
+            if (source.getLogSource() == KnownLogSource.WEBSOCKET_LIVE) {
+                applyLiveWorldState(c, e, state);
+            }
+        });
+        dist.registerHandler(BaseEvent.class, new CustomTriggers(state,
                 pico.getComponent(StatusEffectRepository.class)));
         pico.getComponent(EventMaster.class).start();
 
@@ -402,7 +433,6 @@ public final class TriggeventCore {
             diagnostics.callout(sourceField, seq, ttsOnly, text != null && !text.isBlank(),
                     tts != null && !tts.isBlank(), expired);
             println(MAPPER.writeValueAsString(message));
-            // Report PrintStream write failures once per failure streak.
             if (OUT.checkError()) {
                 diag("stdout write failed while emitting a callout");
             }
@@ -599,7 +629,7 @@ public final class TriggeventCore {
         try {
             r.run();
         } catch (Throwable t) {
-            diag("setting write skipped: " + t);   // The live value is already updated.
+            diag("setting write skipped: " + t);
         }
     }
 

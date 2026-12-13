@@ -225,7 +225,7 @@ final class CustomTriggers implements TypedEventHandler<BaseEvent> {
     }
 
     private static String name(XivCombatant actor) {
-        return actor == null ? "" : actor.getName();
+        return actor == null || actor.getName() == null ? "" : actor.getName();
     }
 
     private static boolean same(XivCombatant one, XivCombatant two) {

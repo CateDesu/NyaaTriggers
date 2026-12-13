@@ -122,6 +122,10 @@ def read_telesto_response(request, timeout: float, stopping: threading.Event,
     http_connection = connection_type(http.client.HTTPConnection)
     https_connection = connection_type(http.client.HTTPSConnection)
 
+    scheme = urllib.parse.urlsplit(request.full_url).scheme.lower()
+    if scheme not in ("http", "https"):
+        raise ValueError(f"Unsupported Telesto URI scheme: {scheme or 'missing'}")
+
     class HttpHandler(urllib.request.HTTPHandler):
         def http_open(self, req):
             return self.do_open(http_connection, req)
@@ -130,10 +134,26 @@ def read_telesto_response(request, timeout: float, stopping: threading.Event,
         def https_open(self, req):
             return self.do_open(https_connection, req, context=self._context)
 
-    handlers = [HttpHandler(), HttpsHandler()]
+    class HttpRedirectHandler(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            target_scheme = urllib.parse.urlsplit(newurl).scheme.lower()
+            if target_scheme not in ("http", "https"):
+                raise urllib.error.URLError(f"Blocked Telesto redirect to unsupported scheme: {target_scheme}")
+            return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+    opener = urllib.request.OpenerDirector()
     if not use_proxy or _is_loopback_uri(request.full_url):
-        handlers.append(urllib.request.ProxyHandler({}))
-    opener = urllib.request.build_opener(*handlers)
+        opener.add_handler(urllib.request.ProxyHandler({}))
+    else:
+        opener.add_handler(urllib.request.ProxyHandler())
+    for handler in (
+        HttpHandler(),
+        HttpsHandler(),
+        HttpRedirectHandler(),
+        urllib.request.HTTPDefaultErrorHandler(),
+        urllib.request.HTTPErrorProcessor(),
+    ):
+        opener.add_handler(handler)
 
     def watch():
         while not done.wait(0.02):

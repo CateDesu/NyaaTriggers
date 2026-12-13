@@ -9,6 +9,7 @@ import threading
 from nyaatriggers.death_recap import DeathRecap
 from nyaatriggers.dps_meter import DpsMeter
 from nyaatriggers.prog_session import COMPLETE_REASONS, LATE_DEATH_SECONDS
+from nyaatriggers.recap_filters import collect_recap_statuses
 
 LOG_KINDS = {b"01", b"02", b"03", b"04", b"21", b"22", b"24", b"25", b"26", b"30", b"33",
              b"37", b"38", b"39", b"42", b"43", b"260"}
@@ -34,16 +35,7 @@ class ImportedRecaps:
         self._file.write(raw)
         self.records.append({key: death[key] for key in ("id", "actor", "name", "zone", "when")} |
                             {"offset": offset, "size": len(raw), "pull": pull})
-        for statuses in [death["statuses"]] + [event.get(key, []) for event in death["events"]
-                                               for key in ("statuses", "source_statuses")]:
-            for status in statuses:
-                ident = status.get("id")
-                if isinstance(ident, int) and 0 < ident <= 65535:
-                    self.statuses[str(ident)] = {"id": ident, "name": status["name"]}
-        for event in death["events"]:
-            ident = event.get("status_id")
-            if isinstance(ident, int) and 0 < ident <= 65535:
-                self.statuses.setdefault(str(ident), {"id": ident, "name": event["name"]})
+        collect_recap_statuses(self.statuses, death, by_id=True)
 
     def read(self, record):
         self._file.seek(record["offset"])
@@ -129,7 +121,8 @@ def read_log(path, cancel=None, progress=None):
                 if raw.split(b"|", 1)[0] not in LOG_KINDS:
                     continue
                 try:
-                    fields = raw.decode("utf-8-sig").rstrip("\r\n").split("|")
+                    text = raw.decode("utf-8-sig").rstrip("\r\n")
+                    fields = text.split("|")
                     if len(fields) < 3:
                         raise ValueError("Missing fields")
                     parsed = datetime.fromisoformat(fields[1])
@@ -141,11 +134,15 @@ def read_log(path, cancel=None, progress=None):
                 except (UnicodeError, ValueError, OverflowError, OSError):
                     result.skipped += 1
                     continue
+                # A delayed copy of the zone line carries the original timestamp.
+                if fields[0] == "01" and meter.is_repeated_raw_zone(text):
+                    continue
                 if previous is not None and stamp < previous - 1:
                     active_pull = 0
                     recap_until = None
                     meter.feed_lost()
                     recap.reset()
+                    recap.zone = ""
                     previous = None
                 observed = max(stamp, previous) if previous is not None else stamp
                 previous = observed

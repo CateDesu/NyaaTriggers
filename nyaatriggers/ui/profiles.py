@@ -8,10 +8,11 @@ from PyQt6.QtCore import Qt
 
 from nyaatriggers import app_common as ac
 from nyaatriggers.locale_util import _
-from nyaatriggers.record_store import load_records, read_record, record_id, write_record
+from nyaatriggers.record_store import load_records, read_record, record_bytes, record_id, write_record
 from nyaatriggers.trigger_profiles import (
     DEFAULT_PROFILE_ID, SOURCES, apply_choices, capture_profile, preserve_default, validate_profile,
 )
+from nyaatriggers.ui.settings_tab import _settings_bytes
 
 _PENDING_PROFILE = "pending_trigger_profile"
 
@@ -162,13 +163,16 @@ class ProfilesMixin:
             return True
         return current != baseline
 
-    def _write_profile_intent(self, profile, *, preserve_local=False):
+    def _profile_intent(self, profile, *, preserve_local=False):
         record_id(profile.get("id"))
         validate_profile(profile)
+        baseline = None if preserve_local else getattr(self, "_local_trigger_baseline", None)
+        return {"version": 1, "id": DEFAULT_PROFILE_ID, "profile": profile,
+                "local_baseline": baseline, "preserve_local": preserve_local}
+
+    def _write_profile_intent(self, profile, *, preserve_local=False):
         write_record(self._profile_intent_path().parent,
-                     {"version": 1, "id": DEFAULT_PROFILE_ID, "profile": deepcopy(profile),
-                      "local_baseline": deepcopy(getattr(self, "_local_trigger_baseline", None)),
-                      "preserve_local": preserve_local})
+                     self._profile_intent(profile, preserve_local=preserve_local))
 
     def _persist_profile_choice(self, profile, *, preserve_local=False):
         self._settings["active_trigger_profile"] = profile["id"]
@@ -316,6 +320,7 @@ class ProfilesMixin:
         if getattr(self, "_local_corrupt", False):
             self._set_profile_status(_("Repair the unreadable local trigger file before applying a profile."))
             return False
+        default = None
         if profile["id"] != DEFAULT_PROFILE_ID:
             if self._default_unreadable or (self._active_profile_id != DEFAULT_PROFILE_ID and self._default_profile is None):
                 self._set_profile_status(_("Default could not be loaded. Repair the saved Default profile before switching profiles."))
@@ -323,25 +328,66 @@ class ProfilesMixin:
             previous = None if self._active_profile_id == DEFAULT_PROFILE_ID else self._default_profile
             try:
                 default = preserve_default(self, previous, profile)
-                write_record(self._profiles_dir, default)
-            except (OSError, ValueError) as exc:
+            except ValueError as exc:
                 self._set_profile_status(_("Could not save Default: {error}").format(error=exc))
                 return False
-            self._default_profile = default
         before = capture_profile(self, "Previous setup", self._active_profile_id)
         rollback = preserve_default(self, before, profile)
-        old_settings = deepcopy(self._settings)
+        old_settings = self._settings.copy()
         old_local_ids = self._local_ids.copy()
         old_disabled = deepcopy(self._engine_disabled)
         old_edits = {src: deepcopy(getattr(self, f"_{src}_callout_edits", {})) for src in SOURCES}
+
+        def restore_choices():
+            for trigger in self._triggers:
+                choice = before["local"][trigger.id]
+                trigger.enabled = choice["enabled"]
+                trigger.tts_text = choice["text"]
+            for source in SOURCES:
+                self._engine_disabled[source].clear()
+                self._engine_disabled[source].update(old_disabled[source])
+                edits = getattr(self, f"_{source}_callout_edits", None)
+                if edits is not None:
+                    edits.clear()
+                    edits.update(old_edits[source])
+            self._settings = old_settings
+            self._local_ids = old_local_ids
+
+        previous_speech = {ident: self._triggevent_effective_tts(ident)
+                           for ident in profile["engines"].get("triggevent", {})}
+        try:
+            record_bytes(self._profile_intent(profile))
+            rollback_intent = self._profile_intent(rollback)
+            record_bytes(rollback_intent)
+            _settings_bytes(old_settings | {"active_trigger_profile": rollback["id"], _PENDING_PROFILE: True})
+        except (TypeError, ValueError, RecursionError) as exc:
+            self._set_profile_status(_("Could not save profile recovery data: {error}").format(error=exc))
+            return False
+
+        apply_choices(self, profile)
+        try:
+            # Rollback can follow a successful local trigger write.
+            rollback_intent["local_baseline"] = self._local_trigger_payload()
+            record_bytes(rollback_intent)
+            _settings_bytes(self._settings | {"active_trigger_profile": profile["id"], _PENDING_PROFILE: True})
+        except (TypeError, ValueError, RecursionError) as exc:
+            restore_choices()
+            self._set_profile_status(_("Could not save profile: {error}").format(error=exc))
+            return False
+        if default is not None:
+            try:
+                write_record(self._profiles_dir, default)
+            except (OSError, TypeError, ValueError, RecursionError) as exc:
+                restore_choices()
+                self._set_profile_status(_("Could not save Default: {error}").format(error=exc))
+                return False
+            self._default_profile = default
         try:
             self._write_profile_intent(profile)
         except (OSError, ValueError) as exc:
+            restore_choices()
             self._set_profile_status(_("Could not save profile recovery data: {error}").format(error=exc))
             return False
-        previous_speech = {ident: self._triggevent_effective_tts(ident)
-                           for ident in profile["engines"].get("triggevent", {})}
-        apply_choices(self, profile)
         if not self._persist_profile_choice(profile):
             preserve_local = self._profile_local_changed(getattr(self, "_local_trigger_baseline", None))
             try:
@@ -352,16 +398,7 @@ class ProfilesMixin:
                 rollback_ready = True
             except (OSError, ValueError):
                 rollback_ready = False
-            apply_choices(self, before)
-            for source in SOURCES:
-                self._engine_disabled[source].clear()
-                self._engine_disabled[source].update(old_disabled[source])
-                edits = getattr(self, f"_{source}_callout_edits", None)
-                if edits is not None:
-                    edits.clear()
-                    edits.update(old_edits[source])
-            self._settings = old_settings
-            self._local_ids = old_local_ids
+            restore_choices()
             self._settings[_PENDING_PROFILE] = True
             restored = rollback_ready and self._persist_profile_choice(rollback, preserve_local=preserve_local)
             if (rollback_ready and not restored and not preserve_local
@@ -377,6 +414,17 @@ class ProfilesMixin:
                 self._set_profile_status(_("Profile save and rollback failed. The previous setup is restored in memory. Check the data directory before restarting."))
             self._profile_selection_changed()
             return False
+        current_local = capture_profile(self, "Current setup")["local"]
+        tokens = getattr(self, "_local_speech_tokens", {})
+        changed_local = [ident for ident in list(tokens)
+                         if before["local"].get(ident) != current_local.get(ident)]
+        if hasattr(self, "_cancel_local_speech"):
+            self._cancel_local_speech(changed_local)
+        else:
+            for ident in changed_local:
+                token = tokens.pop(ident, None)
+                if token is not None:
+                    token.cancel()
         self._profile_applied(profile, previous_speech)
         return True
 

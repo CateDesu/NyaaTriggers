@@ -27,8 +27,9 @@ def speech_rows(root):
                 index += 1
             yield from speech_actions(action.findall("LoopActions/Action"), (*path, position))
 
-    fights = {id(folder.find("Triggers")): folder.get("Name", "") for folder in root.iter()
-              if folder.tag in ("ExportedFolder", "Folder")}
+    fights = {id(triggers): folder.get("Name", "") for folder in root.iter()
+              if folder.tag in ("ExportedFolder", "Folder")
+              for triggers in folder.findall("Triggers")}
     for _path, trigger, parent in trigger_entries(root):
         ident = normalized_id(trigger.get("Id"))
         if not ident:
@@ -39,7 +40,7 @@ def speech_rows(root):
     return rows
 
 
-def pack_speech_rows(directory):
+def pack_speech_rows(directory, *, imported=None):
     rows = []
     errors = []
 
@@ -48,7 +49,7 @@ def pack_speech_rows(directory):
         print(f"[triggernometry] could not read pack rows: {exc}", file=sys.stderr)
 
     paths = [path for path in directory.iterdir() if path.is_file() and path.suffix.lower() == ".xml"]
-    for _path, raw in prepared_packs(paths, on_error=failed):
+    for _path, raw in prepared_packs(paths, on_error=failed, imported=imported):
         rows.extend(speech_rows(parse_xml(raw)))
     return rows, bool(errors)
 
@@ -107,7 +108,7 @@ class TriggernometryEditorMixin:
         self._triggernometry_reload_pending = True
         self._apply_pending_triggernometry_packs()
 
-    def _update_triggernometry_pack_inventory(self, old_rows, new_rows, *, directory):
+    def _update_triggernometry_pack_inventory(self, old_rows, new_rows, *, directory, imported=None):
         current = [row for row in self._engine_inventory if row.get("source") == "triggernometry"]
         previous = {row["id"]: row for row in old_rows}
         # The file may already contain an external edit.
@@ -116,7 +117,7 @@ class TriggernometryEditorMixin:
         affected = {row["id"].split("#", 1)[0] for row in old_rows + new_rows}
         incomplete = True
         try:
-            managed, incomplete = pack_speech_rows(directory)
+            managed, incomplete = pack_speech_rows(directory, imported=imported)
         except (OSError, ValueError, RecursionError) as exc:
             print(f"[triggernometry] could not refresh all pack rows: {exc}", file=sys.stderr)
             old_rows = [row for row in previous.values() if row["id"].split("#", 1)[0] in affected]
@@ -128,7 +129,10 @@ class TriggernometryEditorMixin:
                 affected.update(row["id"].split("#", 1)[0] for row in new_rows)
                 old_rows = [row for row in old_rows if row["id"].split("#", 1)[0] in affected]
         available = {row["id"].split("#", 1)[0] for row in new_rows}
-        unavailable = [row for row in previous.values() if row["id"].split("#", 1)[0] not in available] if incomplete else []
+        unavailable = ([row for row in previous.values()
+                        if row["id"].split("#", 1)[0] not in available
+                        and row["id"].split("#", 1)[0] not in affected]
+                       if incomplete else [])
         self._reconcile_triggernometry_speech(old_rows, new_rows)
         self._engine_inventory = [row for row in self._engine_inventory if row.get("source") != "triggernometry"]
         self._engine_inventory.extend(new_rows)

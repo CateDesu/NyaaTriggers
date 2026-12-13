@@ -18,7 +18,6 @@ if [ ! -f "$SHIMS/System.Speech.dll" ] || [ ! -f "$SHIMS/Interop.WMPLib.dll" ]; 
   exit 1
 fi
 
-# Provide NUGET if packages are missing.
 if [ ! -d "$SRC/packages" ]; then
   [ -f "$NUGET" ] || { echo "ERROR: $SRC/packages missing and nuget.exe not at \$NUGET" >&2; exit 1; }
   mono "$NUGET" restore "$SRC/Triggernometry.sln" -PackagesDirectory "$SRC/packages" -NonInteractive

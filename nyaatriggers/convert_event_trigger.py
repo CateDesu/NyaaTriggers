@@ -116,9 +116,9 @@ def convert_file(java_path: Path) -> list[dict]:
     results: list[dict] = []
     seen: set[tuple] = set()
 
-    # Allow comments and annotations between callout annotations and field declarations.
+    # Allow line comments and annotations before the callout field.
     pattern = re.compile(
-        # Anchor annotations to the line so commented declarations are skipped.
+        # Anchoring skips annotations on lines prefixed with //.
         r'(?m)^[ \t]*@NpcCastCallout\(([^)]+)\)'
         # Consume comments whole to avoid overlapping matches on slash runs.
         r'(?:\s|//[^\n]*+|@(?!NpcCastCallout)\w+(?:\([^()]*\))?)*'
@@ -133,6 +133,8 @@ def convert_file(java_path: Path) -> list[dict]:
 
     for match in pattern.finditer(text):
         annotation_body = match.group(1)
+        if re.search(r'\bonYou\s*=\s*true\b', annotation_body):
+            continue
         # Remaining dynamic tokens require the sidecar.
         raw_tts = map_event_tokens(_unescape(match.group(3)))
         if re.search(r'\{(?!source\}|target\})[^{}]*\}', raw_tts):

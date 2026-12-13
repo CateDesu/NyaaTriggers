@@ -316,6 +316,64 @@ class NativeAutomarkersPanel(QWidget):
             widget.setText(str(self._values[ident]))
             widget.setToolTip(_("Enter an integer within the allowed range."))
 
+    def pending_integer_edits(self, saved: dict | None = None):
+        edits = {}
+        for ident, container in self._editors.items():
+            setting = self._settings.get(ident)
+            if not isinstance(setting, dict) or setting.get("type") != "integer":
+                continue
+            widget = getattr(container, "_input", None)
+            if isinstance(widget, QSpinBox):
+                line = widget.lineEdit()
+                raw = line.text().strip() if line is not None else ""
+            elif isinstance(widget, QLineEdit):
+                raw = widget.text().strip()
+            else:
+                continue
+            try:
+                value = int(raw)
+            except ValueError:
+                continue
+            if not self._valid(setting, value):
+                continue
+            if ident in self._invalid_overrides and value == self._values.get(ident):
+                continue
+            if isinstance(saved, dict):
+                default_val = setting.get("value")
+                if not self._valid(setting, default_val):
+                    default_val = setting.get("default")
+                baseline = saved.get(ident, default_val)
+            else:
+                baseline = self._values.get(ident)
+            if type(baseline) is not int or value != baseline:
+                edits[ident] = value
+        return edits
+
+    def sync_committed_values(self, saved: dict) -> None:
+        """Align editor widgets and cached values with settings committed during an aborted exit."""
+        for ident, container in self._editors.items():
+            setting = self._settings.get(ident)
+            if not isinstance(setting, dict) or ident not in saved:
+                continue
+            value = saved[ident]
+            if not self._valid(setting, value):
+                continue
+            self._values[ident] = deepcopy(value)
+            self._invalid_overrides.discard(ident)
+            widget = getattr(container, "_input", None)
+            if widget is None:
+                continue
+            blocker = QSignalBlocker(widget)
+            try:
+                if isinstance(widget, QSpinBox):
+                    widget.setValue(value)
+                elif isinstance(widget, QLineEdit):
+                    widget.setText(str(value))
+                elif isinstance(widget, QCheckBox):
+                    widget.setChecked(bool(value))
+            finally:
+                del blocker
+
     def _jobs_edit(self, ident, widget):
         self._emit(ident, [widget.item(index).text() for index in range(widget.count())])
 

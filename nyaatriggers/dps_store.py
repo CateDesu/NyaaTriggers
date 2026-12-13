@@ -24,8 +24,12 @@ _write_lock = threading.Lock()
 _LOG_NAME = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{2}-[0-9]{2}-[0-9]{2}(?:_[0-9]{3})?\.jsonl")
 
 
+class AppendOutcomeUnknown(OSError):
+    """The append may have reached disk and cannot be retried safely."""
+
+
 def write_pull(log_dir, data: dict, when: "datetime | None" = None) -> Path:
-    """Append a pull and return its path. Retention failures do not discard the new pull."""
+    """Append a pull. A PermissionError means the append did not start."""
     global _last_written
     with _write_lock:
         when = when or datetime.now()
@@ -35,32 +39,30 @@ def write_pull(log_dir, data: dict, when: "datetime | None" = None) -> Path:
         path = _last_written
         if path is None or path.parent != log_dir or not path.exists():
             path = _current_log(log_dir)
-        if path is not None and _is_full(path, title):
-            path = None
+        if path is not None:
+            roll, needs_newline = _inspect_log(path, title)
+            if roll:
+                path = None
         if path is None:
             path = _new_log(log_dir, when)
+            needs_newline = False
         line = json.dumps(data, ensure_ascii=False)
         # Create logs with owner access only, independently of the process umask.
         def _owner_only(path, flags):
             return os.open(path, flags, 0o600)
-        # A partial final line must not corrupt the next record.
-        needs_newline = False
+        append_file = open(path, "a", encoding="utf-8", opener=_owner_only)
         try:
-            with open(path, "rb") as fh:
-                if fh.seek(0, os.SEEK_END) > 0:
-                    fh.seek(-1, os.SEEK_END)
-                    needs_newline = fh.read(1) != b"\n"
-        except OSError:
-            pass
-        with open(path, "a", encoding="utf-8", opener=_owner_only) as fh:
-            # A restored file can replace the active log between pulls.
-            try:
-                os.chmod(path, 0o600)
-            except OSError:
-                pass
-            if needs_newline:
-                fh.write("\n")
-            fh.write(line + "\n")
+            with append_file as fh:
+                # A restored file can replace the active log between pulls.
+                try:
+                    os.chmod(path, 0o600)
+                except OSError:
+                    pass
+                if needs_newline:
+                    fh.write("\n")
+                fh.write(line + "\n")
+        except OSError as exc:
+            raise AppendOutcomeUnknown(str(exc)) from exc
         _last_written = path
         try:
             enforce_retention(log_dir, keep=path)
@@ -133,19 +135,21 @@ def _title_of(raw: str) -> str:
     return str(title) if title else "Unknown"
 
 
-def _is_full(path: Path, title: str) -> bool:
+def _inspect_log(path: Path, title: str) -> tuple[bool, bool]:
+    """Return whether to roll the log and whether its last line needs a newline."""
     counts: "dict[str, int]" = {}
     try:
-        # Replace invalid bytes so one damaged line cannot prevent future recording.
-        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        with open(path, "rb") as existing:
+            data = existing.read()
     except OSError as exc:
-        log_drop("dps-store", f"active log unreadable, roll caps skipped: {exc}")
-        return False
-    for raw in lines:
+        log_drop("dps-store", f"active log unreadable, starting a new log: {exc}")
+        return True, False
+    for raw in data.decode("utf-8", errors="replace").splitlines():
         if not raw.strip():
             continue
         t = _title_of(raw)
         counts[t] = counts.get(t, 0) + 1
         if t == title and counts[t] >= MAX_PULLS_PER_LOG:
-            return True
-    return title not in counts and len(counts) >= MAX_FIGHTS_PER_LOG
+            return True, False
+    full = title not in counts and len(counts) >= MAX_FIGHTS_PER_LOG
+    return full, bool(data and not data.endswith(b"\n"))

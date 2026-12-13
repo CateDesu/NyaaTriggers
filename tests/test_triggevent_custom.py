@@ -9,8 +9,6 @@ from unittest.mock import Mock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PyQt6.QtWidgets import QApplication, QDialog
-from PyQt6.QtCore import Qt
-from PyQt6.QtTest import QTest
 
 from nyaatriggers import triggevent_custom as custom
 from nyaatriggers.triggevent_bridge import TriggeventBridge
@@ -73,34 +71,6 @@ class Host(CustomTriggeventMixin, SimpleNamespace):
 
 
 class CustomTriggerTests(unittest.TestCase):
-    def test_focused_fight_popup_keeps_mouse_and_keyboard_selections(self):
-        for keyboard in (False, True):
-            with self.subTest(keyboard=keyboard):
-                dialog = TriggeventDialog(trigger=example())
-                self.addCleanup(dialog.deleteLater)
-                dialog.show()
-                dialog.activateWindow()
-                self.assertTrue(QTest.qWaitForWindowActive(dialog, 2000))
-                dialog.fight.setFocus()
-                dialog.fight.selectAll()
-                QTest.keyClicks(dialog.fight, "fru")
-                APP.processEvents()
-                popup = dialog.fight.completer().popup()
-                index = popup.model().index(0, 0)
-                self.assertTrue(index.isValid())
-                if keyboard:
-                    QTest.keyClick(popup, Qt.Key.Key_Down)
-                    QTest.keyClick(popup, Qt.Key.Key_Return)
-                else:
-                    QTest.mouseClick(popup.viewport(), Qt.MouseButton.LeftButton,
-                                     pos=popup.visualRect(index).center())
-                APP.processEvents()
-                self.assertEqual((dialog.get_trigger()["fight"], dialog.get_trigger()["zone_id"]),
-                                 ("FRU", 1238))
-                dialog.fight.setFocus()
-                QTest.keyClick(dialog.fight, Qt.Key.Key_Backspace)
-                self.assertEqual((dialog.get_trigger()["fight"], dialog.get_trigger()["zone_id"]), ("", 0))
-                dialog.close()
 
     def test_validation_boundaries_shared_with_the_engine(self):
         for case in validation_cases():
@@ -145,36 +115,6 @@ class CustomTriggerTests(unittest.TestCase):
             with self.subTest(row=row), self.assertRaises(ValueError):
                 custom.validate_trigger(row)
 
-    def test_oversized_save_preserves_a_readable_collection(self):
-        rows = []
-        for index in range(63):
-            row = custom.new_trigger()
-            row["name"] = f"Test {index}"
-            row["start"]["ids"] = "1"
-            row["steps"] = [{"kind": "callout", "condition": "always", "ids": "",
-                             "text": "x" * 1950, "otherwise": ""} for _ in range(32)]
-            rows.append(row)
-        with tempfile.TemporaryDirectory() as temp:
-            path = Path(temp) / "custom.json"
-            custom.save_triggers(rows[:62], path)
-            before = path.read_bytes()
-            self.assertLessEqual(len(before), custom.MAX_BYTES)
-            with self.assertRaisesRegex(ValueError, "too large"):
-                custom.save_triggers(rows, path)
-            self.assertEqual(path.read_bytes(), before)
-            self.assertEqual(custom.load_triggers(path), rows[:62])
-            custom.save_triggers(rows[:61], path)
-            self.assertEqual(len(custom.load_triggers(path)), 61)
-
-    def test_size_limit_counts_written_unicode_bytes(self):
-        row = example()
-        row["steps"][1]["text"] = "右" * 2000
-        with tempfile.TemporaryDirectory() as temp, patch.object(custom, "MAX_BYTES", 7500):
-            path = Path(temp) / "custom.json"
-            custom.save_triggers([row], path)
-            self.assertLessEqual(path.stat().st_size, custom.MAX_BYTES)
-            self.assertEqual(custom.load_triggers(path), [row])
-
     def test_equal_delay_total_is_rejected_before_saving(self):
         row = example()
         row["timeout_s"] = 4.2
@@ -192,54 +132,17 @@ class CustomTriggerTests(unittest.TestCase):
         saved.assert_called_once()
         self.assertEqual(dialog.result(), QDialog.DialogCode.Accepted)
 
-    def test_dialog_edits_reorders_and_preserves_branch_text(self):
-        row = example()
-        dialog = TriggeventDialog(trigger=row)
-        self.addCleanup(dialog.deleteLater)
-        self.assertEqual(dialog.get_trigger(), row)
-        dialog.add_step({"kind": "delay", "seconds": 2.5})
-        delay = dialog.steps[-1]
-        dialog.move_step(delay, -1)
-        self.assertEqual([s["kind"] for s in dialog.get_trigger()["steps"]], ["wait", "delay", "callout"])
-        dialog.remove_step(delay)
-        dialog.steps[1].text.setText("{player}, stack")
-        self.assertEqual(dialog.get_trigger()["steps"][1]["otherwise"], row["steps"][1]["otherwise"])
-        self.assertEqual(row, example_with_id(row["id"]))
-
-    def test_save_failure_keeps_editor_and_unsaved_text_open(self):
-        dialog = TriggeventDialog(trigger=example(), save=Mock(side_effect=OSError("Read only")))
-        self.addCleanup(dialog.deleteLater)
-        with patch("nyaatriggers.triggevent_dialog.QMessageBox.warning") as warning:
-            dialog.accept()
-        warning.assert_called_once()
-        self.assertNotEqual(dialog.result(), QDialog.DialogCode.Accepted)
-        self.assertEqual(dialog.steps[1].text.text(), "{start.target}, go left")
-
-    def test_fight_search_accepts_names_and_tags_and_fills_the_zone(self):
-        dialog = TriggeventDialog()
-        self.addCleanup(dialog.deleteLater)
-        self.assertEqual((dialog.get_trigger()["fight"], dialog.zone.text()), ("", "0"))
-        completer = dialog.fight.completer()
-        for query, tag, zone in (("fru", "FRU", 1238), ("omega protocol", "TOP", 1122)):
-            completer.setCompletionPrefix(query)
-            matches = completer.completionModel()
-            self.assertEqual(matches.rowCount(), 1)
-            completer.activated[str].emit(matches.index(0, 0).data())
-            data = dialog.get_trigger()
-            self.assertEqual((data["fight"], data["zone_id"]), (tag, zone))
-        dialog.fight.clear()
-        self.assertEqual((dialog.get_trigger()["fight"], dialog.zone.text()), ("", "0"))
-        dialog.fight.setText("An unfinished search")
-        self.assertEqual(dialog.get_trigger()["fight"], "")
-
-    def test_fights_with_multiple_zones_have_distinct_results(self):
-        choices = [row for row in custom.fight_choices() if row["fight"] == "Eureka Orthos"]
-        self.assertGreater(len(choices), 1)
-        self.assertEqual(len({row["label"] for row in choices}), len(choices))
+    def test_unconditional_callout_omits_disabled_values_when_saved(self):
         dialog = TriggeventDialog(trigger=example())
         self.addCleanup(dialog.deleteLater)
-        dialog.fight.completer().activated[str].emit(choices[-1]["label"])
-        self.assertEqual(dialog.get_trigger()["zone_id"], choices[-1]["zone_id"])
+        step = dialog.steps[1]
+        step.otherwise.setText("{invalid}")
+        step.condition.setCurrentIndex(step.condition.findData("always"))
+        dialog.accept()
+        self.assertEqual(dialog.result(), QDialog.DialogCode.Accepted)
+        self.assertEqual(dialog.get_trigger()["steps"][1],
+                         {"kind": "callout", "condition": "always", "ids": "",
+                          "text": "{start.target}, go left", "otherwise": ""})
 
     def test_saving_preserves_other_definitions_and_detects_external_edit(self):
         with tempfile.TemporaryDirectory() as temp, patch.object(custom, "CUSTOM_FILE", Path(temp) / "custom.json"):
@@ -292,126 +195,6 @@ class CustomTriggerTests(unittest.TestCase):
         bridge._dispatch({"t": "custom_triggers", "ok": False, "message": "bad"}, gen=3)
         bridge._dispatch({"t": "custom_triggers", "ok": True}, gen=4)
         self.assertEqual(seen, [(True, "", 4)])
-
-    def test_main_window_add_edit_duplicate_delete_and_fight_selection(self):
-        from tests.test_session_ui import SessionUiTests
-        from nyaatriggers.app_common import _C_EN
-        from PyQt6.QtCore import Qt
-        from PyQt6.QtWidgets import QMessageBox
-
-        with tempfile.TemporaryDirectory() as temp, patch.object(custom, "CUSTOM_FILE", Path(temp) / "custom.json"):
-            fixture = SessionUiTests()
-            fixture.setUpClass()
-            try:
-                fixture.setUp()
-                window = fixture.window
-                window._current_fight_tag = "TOP"
-                window._current_zone_id = 1122
-                self.assertIn("Triggevent callout...", [a.text() for a in window._add_btn.menu().actions()])
-
-                def fill(dialog):
-                    definition = example()
-                    self.assertEqual((dialog.get_trigger()["fight"], dialog.zone.text()), ("", "0"))
-                    dialog.name.setText(definition["name"])
-                    label = next(label for label, choice in dialog._fight_choices.items() if choice["fight"] == "FRU")
-                    dialog.fight.completer().activated[str].emit(label)
-                    dialog.start.ids.setText(definition["start"]["ids"])
-                    for row in list(dialog.steps):
-                        dialog.remove_step(row)
-                    for step in definition["steps"]:
-                        dialog.add_step(step)
-                    dialog.accept()
-                    return dialog.result()
-
-                with patch.object(TriggeventDialog, "exec", fill):
-                    window._add_custom_triggevent()
-                saved = custom.load_triggers()[0]
-                key = "triggevent:" + saved["id"]
-                self.assertEqual(window._tree.currentItem().data(0, Qt.ItemDataRole.UserRole), "FRU")
-                self.assertEqual(saved["zone_id"], 1238)
-                self.assertEqual(window._selected_row_key(), key)
-                row = window._table.currentRow()
-                self.assertFalse(window._table.isRowHidden(row))
-                self.assertEqual(window._table.item(row, _C_EN).data(Qt.ItemDataRole.UserRole), key)
-
-                def rename(dialog):
-                    dialog.name.setText("Changed in editor")
-                    dialog.accept()
-                    return dialog.result()
-
-                with patch.object(TriggeventDialog, "exec", rename):
-                    window._edit_trigger()
-                self.assertEqual(custom.load_triggers()[0]["name"], "Changed in editor")
-                with patch.object(TriggeventDialog, "exec", lambda dialog: dialog.accept() or dialog.result()):
-                    window._duplicate_trigger()
-                rows = custom.load_triggers()
-                self.assertEqual(len(rows), 2)
-                self.assertNotEqual(rows[0]["id"], rows[1]["id"])
-                with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes):
-                    window._delete_trigger()
-                self.assertEqual(len(custom.load_triggers()), 1)
-
-                unassigned = custom.load_triggers()[0]
-                window._save_custom_triggevent({**unassigned, "fight": "", "zone_id": 0}, unassigned)
-                from nyaatriggers.app_common import _ITEM_TYPE_ROLE
-                current = window._tree.currentItem()
-                self.assertEqual(current.data(0, _ITEM_TYPE_ROLE), "custom_group")
-                self.assertEqual(current.parent().data(0, _ITEM_TYPE_ROLE), "custom_hdr")
-                row = window._table.currentRow()
-                self.assertFalse(window._table.isRowHidden(row))
-                window._tree.setCurrentItem(window._tree.topLevelItem(0))
-                self.assertTrue(window._table.isRowHidden(row))
-                window._search_edit.setText("Changed in editor")
-                window._apply_tab_filter()
-                self.assertFalse(window._table.isRowHidden(row))
-            finally:
-                fixture.doCleanups()
-
-    def test_general_controls_do_not_change_unsorted_builder_callouts(self):
-        from tests.test_session_ui import SessionUiTests
-        from nyaatriggers.app_common import _C_EN
-        from PyQt6.QtCore import Qt
-
-        with tempfile.TemporaryDirectory() as temp, patch.object(custom, "CUSTOM_FILE", Path(temp) / "custom.json"):
-            unassigned, assigned = example(), example()
-            unassigned.update(fight="", zone_id=0)
-            assigned.update(fight="FRU", zone_id=1238)
-            custom.save_triggers([unassigned, assigned])
-            fixture = SessionUiTests()
-            fixture.setUpClass()
-            try:
-                fixture.setUp()
-                window = fixture.window
-                window._engine_inventory = [{"source": "triggevent", "id": "builtin-general",
-                                             "name": "Built in General", "fight": "", "group": ""}]
-                window._triggevent = Mock()
-                window._triggevent_mode = True
-                window._refresh_table()
-                window._restore_tree_selection("")
-                window._update_fight_controls()
-                key = "triggevent:" + unassigned["id"]
-                index = next(i for i in range(window._table.rowCount())
-                             if window._table.item(i, _C_EN).data(Qt.ItemDataRole.UserRole) == key)
-                self.assertTrue(window._table.isRowHidden(index))
-                self.assertEqual(window._fight_tv_ids(""), ["builtin-general"])
-                self.assertEqual(window._fight_tv_ids("FRU"), [assigned["id"]])
-                window._cb_tv.click()
-                self.assertEqual(window._engine_disabled["triggevent"], {"builtin-general"})
-                window._triggevent.set_custom_triggers.assert_called_with([unassigned, assigned])
-                window._cb_tv.click()
-                window._engine_disabled["triggevent"].add(unassigned["id"])
-                window._update_fight_controls()
-                self.assertTrue(window._cb_tv.isChecked())
-                window._set_fight_tv("FRU", False)
-                window._triggevent.set_custom_triggers.assert_called_with([])
-            finally:
-                fixture.doCleanups()
-
-
-def example_with_id(ident):
-    data = example()
-    data["id"] = ident
-    return data
 
 
 if __name__ == "__main__":

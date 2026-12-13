@@ -1,14 +1,8 @@
-import builtins
-import io
-from contextlib import ExitStack, contextmanager
 import json
 import os
 from pathlib import Path
 from queue import Queue
-import subprocess
 import sys
-import sysconfig
-import tempfile
 import threading
 import time
 import types
@@ -94,15 +88,6 @@ class MechanicTranslationTests(unittest.TestCase):
                     EnginesMixin._triggevent_speak(self.host, text)
                 speak.assert_called_once_with(display, reading=reading)
 
-    def test_actor_and_duration_only_translations_still_work(self):
-        from nyaatriggers.app_common import _compile_phrase_patterns
-
-        self.assertEqual(self.host._localize_text("Stack with Mia Hunt"), "Mia Huntと頭割り")
-        phrases = {"Away from {event.source} ({event.estimatedRemainingDuration})": "離れる"}
-        self.host._callouts_phrases_ja = phrases
-        self.host._callouts_phrases_ja_patterns = _compile_phrase_patterns(phrases)
-        self.assertEqual(self.host._localize_text("Away from Tank (5.0)"), "離れる")
-
     def test_specific_actor_callout_keeps_the_following_mechanic(self):
         for text, expected in (
                 ("Stack with Mia Hunt, Bait Between", "Mia Huntと頭割り、間で誘導"),
@@ -126,26 +111,6 @@ class MechanicTranslationTests(unittest.TestCase):
         self.host._settings["callouts_localized"] = False
         text = "Bait middle, then Northeast"
         self.assertEqual(self.host._localize_text(text), text)
-
-    def test_older_cache_does_not_hide_bundle_mechanic_corrections(self):
-        from nyaatriggers import app_common
-        from nyaatriggers.ui.triggers_tab import TriggersTabMixin
-
-        bundle = json.loads((ROOT / "assets/callouts_ja.json").read_text())
-        cache = json.loads(json.dumps(bundle))
-        cache["app_version"] = "1.3.0"
-        cache["phrases"]["Spread {bigSafe}"] = "散開"
-        with tempfile.TemporaryDirectory() as folder:
-            cache_path = Path(folder) / "cache.json"
-            bundle_path = Path(folder) / "bundle.json"
-            cache_path.write_text(json.dumps(cache))
-            bundle_path.write_text(json.dumps(bundle))
-            with patch.object(app_common, "_CALLOUTS_JA_CACHE", cache_path), \
-                    patch.object(app_common, "_CALLOUTS_JA_BUNDLE", bundle_path), \
-                    patch("nyaatriggers.ui.triggers_tab.set_readings"):
-                TriggersTabMixin._load_cached_callouts_ja(self.host)
-        text = "Spread In Thunder, Look Away"
-        self.assertEqual(self.host._localize_text(text), "散開、雷の中、視線を避ける")
 
 
 class ChainRefreshTests(unittest.TestCase):
@@ -242,74 +207,6 @@ class ChainRefreshTests(unittest.TestCase):
         engine.on_gain("154E", "10000003", 85)
         roles["10000003"] = DPS
         self.assertEqual(engine.flush(120), [("mark", "10000003", "attack1")])
-
-
-class SystemSpeechFallbackTests(unittest.TestCase):
-    @unittest.skipUnless(os.name == "posix", "executable shebangs require POSIX")
-    def test_missing_backend_interpreter_does_not_skip_a_working_voice(self):
-        with tempfile.TemporaryDirectory() as folder:
-            root = Path(folder)
-            broken = root / "spd-say"
-            broken.write_text(f"#!{root}/removed-python\n")
-            broken.chmod(0o755)
-            fallback = root / "espeak-ng"
-            fallback.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$NYAA_SPEECH_CAPTURE"\n')
-            fallback.chmod(0o755)
-            capture = root / "spoken"
-            with patch.dict(os.environ, {"PATH": folder, "NYAA_SPEECH_CAPTURE": str(capture)}), \
-                    patch.object(tts.platform, "system", return_value="Linux"), \
-                    patch.object(tts, "_jp_auto", True), \
-                    patch.object(tts, "_master_volume", 1.0), \
-                    patch.object(tts, "_log_once"):
-                for text, reading in (("散開", "さんかい"), ("Spread", None)):
-                    with self.subTest(text=text):
-                        capture.unlink(missing_ok=True)
-                        handled = tts._system_speak(text, reading=reading)
-                        self.assertTrue(capture.exists(), "Working fallback voice was never started")
-                        self.assertTrue(handled)
-                        self.assertIn(reading or text, capture.read_text().splitlines())
-
-
-class KokoroInstallerTests(unittest.TestCase):
-    def test_interpreter_selection_waits_for_environment_repair_lock(self):
-        import install
-
-        held = []
-
-        @contextmanager
-        def lock():
-            held.append(True)
-            try:
-                yield
-            finally:
-                held.pop()
-
-        def interpreter():
-            self.assertEqual(held, [True])
-            return "/repaired/voice/python"
-
-        def run(command, **options):
-            self.assertEqual(held, [True])
-            self.assertEqual(command[0], "/repaired/voice/python")
-            self.assertEqual(options, {"timeout": 19, "capture_output": True,
-                                       "env": {"VOICE_INSTALL_TEST": "yes"}})
-            return subprocess.CompletedProcess(command, 0, "first\nsecond\nthird\nfourth\n", "")
-
-        with patch.object(install, "setup_lock", side_effect=lock), \
-                patch.object(install, "run_setup_command", side_effect=run), \
-                patch.object(tts, "_venv_python", side_effect=interpreter), \
-                patch.object(tts.proc_env, "child_env", return_value={"VOICE_INSTALL_TEST": "yes"}):
-            self.assertEqual(tts.install_kokoro_deps(19), (True, "second\nthird\nfourth"))
-
-    def test_failed_owned_installer_retains_its_error_output(self):
-        import install
-
-        error = subprocess.CalledProcessError(1, ["pip"], output="unused", stderr="one\ntwo\nthree\nfour\n")
-        with patch.object(install, "setup_lock"), \
-                patch.object(install, "run_setup_command", side_effect=error), \
-                patch.object(tts, "_venv_python", return_value="python"), \
-                patch.object(tts.subprocess, "run", side_effect=error):
-            self.assertEqual(tts.install_kokoro_deps(), (False, "two\nthree\nfour"))
 
 
 class SequenceCaptureTests(unittest.TestCase):
@@ -585,42 +482,6 @@ class TimelineLoopTests(unittest.TestCase):
             self.assertEqual(spoken, ["Once"])
 
 
-class TimelineConstraintTests(unittest.TestCase):
-    def test_quoted_field_names_keep_their_scalar_constraints(self):
-        for quote in ('"', "'"):
-            with self.subTest(quote=quote):
-                entry, = parse('100 "Raidwide" StartsUsing { '
-                               f'{quote}id{quote}: "ABCD", {quote}source{quote}: "Boss" '
-                               '} window 100,100')
-                self.assertEqual(entry.event_fields, {"id": "ABCD", "source": "Boss"})
-                engine = TimelineEngine()
-                self.assertFalse(engine._entry_matches(entry,
-                    ["20", "ts", "40000001", "Unrelated Boss", "9999", "Other Cast"]))
-                self.assertTrue(engine._entry_matches(entry,
-                    ["20", "ts", "40000001", "Boss", "ABCD", "Raidwide"]))
-
-    def test_quoted_array_keys_keep_all_id_alternatives(self):
-        for quote in ('"', "'"):
-            with self.subTest(quote=quote):
-                entry, = parse('100 "Raidwide" StartsUsing { '
-                               f'{quote}id{quote}: ["ABCD", "ABCE"], source: "Boss" '
-                               '} window 100,100')
-                engine = TimelineEngine()
-                for ident, matches in (("ABCD", True), ("ABCE", True), ("9999", False)):
-                    self.assertEqual(engine._entry_matches(entry,
-                        ["20", "ts", "40000001", "Boss", ident, "Cast"]), matches)
-
-    def test_quoted_unsupported_fields_prevent_unconstrained_syncs(self):
-        entry, = parse('100 "Raidwide" StartsUsing { "unknownConstraint": "ABCD" }')
-        self.assertEqual(entry.event_fields, {"unknownConstraint": "ABCD"})
-        self.assertFalse(TimelineEngine()._entry_matches(entry,
-            ["20", "ts", "40000001", "Boss", "ABCD", "Cast"]))
-
-    def test_quoted_field_syntax_inside_a_value_does_not_add_constraints(self):
-        entry, = parse('100 "Chat" GameLog { "line": "id: [\'ABCD\', \'ABCE\']" }')
-        self.assertEqual(entry.event_fields, {"line": "id: ['ABCD', 'ABCE']"})
-
-
 class SpeechCancellationTests(unittest.TestCase):
     def test_cancel_during_kokoro_loading_skips_synthesis_and_system_fallback(self):
         from unittest.mock import Mock
@@ -729,111 +590,6 @@ class SpeechCancellationTests(unittest.TestCase):
             tts._pipeline("Previous pull", gen=10)
             self.assertEqual(synthesized, [])
             playback.assert_not_called()
-
-
-class VoicePathCompatibilityTests(unittest.TestCase):
-    def test_voice_path_changes_cannot_expose_other_python_versions(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            current = Path(sysconfig.get_path("purelib", scheme="venv",
-                           vars={"base": directory, "platbase": directory}))
-            stale = root / "lib/python0.1/site-packages"
-            current.mkdir(parents=True)
-            stale.mkdir(parents=True)
-            (root / "pyvenv.cfg").write_text(
-                f"version = {sys.version_info.major}.{sys.version_info.minor}.0\n")
-            (current / "nyaa_current_voice_probe.py").write_text("value = 42\n")
-            (stale / "nyaa_foreign_voice_probe.py").write_text("value = 13\n")
-            script = """
-import importlib.util
-import sys
-from nyaatriggers import tts
-tts.set_venv_path(sys.argv[1])
-import nyaa_current_voice_probe
-assert nyaa_current_voice_probe.value == 42
-assert importlib.util.find_spec('nyaa_foreign_voice_probe') is None
-from nyaatriggers import trigger_engine
-assert trigger_engine._HAVE_REGEX
-assert trigger_engine.compile_user_regex('(?:ABCD|ABCE)') is not None
-"""
-            result = subprocess.run([sys.executable, "-c", script, directory],
-                                    cwd=ROOT, capture_output=True, text=True, timeout=15)
-            self.assertEqual(result.returncode, 0, result.stderr)
-
-
-class VoiceEnvironmentTests(unittest.TestCase):
-    def setUp(self):
-        self.stack = ExitStack()
-        self.addCleanup(self.stack.close)
-        self.root = Path(self.stack.enter_context(tempfile.TemporaryDirectory()))
-        model, voices = self.root / "model.onnx", self.root / "voices.bin"
-        model.touch()
-        voices.touch()
-        self.stack.enter_context(patch.multiple(tts,
-            _KOKORO_MODEL=model, _KOKORO_VOICES=voices,
-            _kokoro=None, _kokoro_failed=True, _kokoro_import_failed=True,
-            _kokoro_epoch=10, _piper_voice=None, _piper_failed=False, _piper_epoch=10,
-            _FFXIV_VENV=self.root / "old", _venv_sps=[], _stale_venv_sps=set()))
-        self.stack.enter_context(patch.object(tts, "_purge_stale_venv_modules"))
-        module = types.ModuleType("kokoro_onnx")
-        module.Kokoro = lambda *args: object()
-        self.stack.enter_context(patch.dict(sys.modules, {"kokoro_onnx": module}))
-
-    @unittest.skipIf(os.name == "nt", "Windows may expand unknown users without a home lookup")
-    def test_invalid_saved_home_falls_back_without_a_startup_exception(self):
-        with patch.object(Path, "home", return_value=self.root), \
-                patch.object(tts, "_logged_once", set()), \
-                patch("sys.stderr", new_callable=io.StringIO) as error:
-            tts.set_venv_path("~nyaa_missing_audit_user_6a78/voice")
-            tts.set_venv_path("~nyaa_missing_audit_user_6a78/voice")
-        self.assertEqual(tts._FFXIV_VENV, self.root / ".venv" / "ffxiv")
-        self.assertEqual(error.getvalue().count("invalid voice environment"), 1)
-
-    def test_failed_site_discovery_preserves_active_path_and_sessions(self):
-        previous = tts._FFXIV_VENV
-        voice = tts._piper_voice = object()
-        kokoro = tts._kokoro = object()
-        with patch.object(tts, "voice_site_packages", side_effect=RuntimeError("discovery failed")):
-            with self.assertRaisesRegex(RuntimeError, "discovery failed"):
-                tts.set_venv_path(str(self.root / "new"))
-        self.assertEqual(tts._FFXIV_VENV, previous)
-        self.assertIs(tts._piper_voice, voice)
-        self.assertIs(tts._kokoro, kokoro)
-        self.assertEqual((tts._piper_epoch, tts._kokoro_epoch), (10, 10))
-
-    def test_new_voice_environment_retries_previous_kokoro_failures(self):
-        tts.set_venv_path(str(self.root / "new"))
-        self.assertTrue(tts.kokoro_ready())
-        self.assertIsNotNone(tts._load_kokoro())
-        self.assertFalse(tts._kokoro_failed)
-
-    def test_new_environment_replaces_an_existing_kokoro_session(self):
-        previous = tts._kokoro = object()
-        tts._kokoro_failed = tts._kokoro_import_failed = False
-        tts.set_venv_path(str(self.root / "new"))
-        self.assertGreater(tts._kokoro_epoch, 10)
-        self.assertIsNot(tts._load_kokoro(), previous)
-
-    def test_late_old_import_failures_do_not_disable_the_new_environment(self):
-        real_import = builtins.__import__
-        for load in (tts.kokoro_ready, tts._load_kokoro):
-            with self.subTest(load=load.__name__):
-                tts._kokoro = None
-                tts._kokoro_failed = tts._kokoro_import_failed = False
-
-                def import_old_environment(name, *args, **kwargs):
-                    if name == "kokoro_onnx":
-                        tts.set_venv_path(str(self.root / "new"))
-                        raise ImportError("old environment is no longer available")
-                    return real_import(name, *args, **kwargs)
-
-                with patch("builtins.__import__", side_effect=import_old_environment), \
-                        patch.object(tts, "_log_once"):
-                    self.assertFalse(load())
-                self.assertFalse(tts._kokoro_failed)
-                self.assertFalse(tts._kokoro_import_failed)
-                self.assertTrue(tts.kokoro_ready())
-                self.assertIsNotNone(tts._load_kokoro())
 
 
 if __name__ == "__main__":

@@ -3,13 +3,15 @@ import sys
 import threading
 import time
 from collections import deque
+from html import escape
 from pathlib import Path
+from weakref import WeakSet
 
 from PyQt6.QtWidgets import (
     QCheckBox, QComboBox, QFrame, QLayout, QListWidget, QMainWindow, QScrollArea, QSlider, QButtonGroup,
     QStackedWidget, QWidget, QVBoxLayout, QHBoxLayout, QPushButton, QTableWidget,
     QTableWidgetItem, QHeaderView, QLineEdit, QLabel, QPlainTextEdit, QSplitter, QTreeWidget,
-    QAbstractItemView, QStyle, QStyleOptionButton, QStylePainter,
+    QAbstractItemView, QSizePolicy, QStyle, QStyleOptionButton, QStylePainter,
 )
 from PyQt6.QtCore import Qt, QRect, QSize, QTimer, QUrl, QRectF, QEvent, pyqtSignal, pyqtSlot
 from PyQt6.QtGui import (
@@ -21,7 +23,7 @@ from nyaatriggers.trigger_engine import Trigger
 from nyaatriggers.ws_client import WSClient
 from nyaatriggers.pull_capture import PullCapture
 from nyaatriggers.tts import (
-    speak, play_sound, interrupt as tts_interrupt, set_venv_path, set_master_volume, set_engine,
+    SpeechToken, speak, play_sound, interrupt as tts_interrupt, set_venv_path, set_master_volume, set_engine,
     default_engine, set_jp_voice, set_jp_auto, set_jp_neural, kokoro_ready, _ensure_worker,
     _load_piper, suspend as tts_suspend, resume as tts_resume,
 )
@@ -255,15 +257,38 @@ class _BrandLabel(QLabel):
         p.fillPath(path, QBrush(self._color))
         p.end()
 
+class _ConnectionStatusLabel(QLabel):
+    def __init__(self, text):
+        super().__init__()
+        self.setTextFormat(Qt.TextFormat.PlainText)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.setText(text)
+
+    def setText(self, text):
+        self._full_text = text
+        self._fit_text()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._fit_text()
+
+    def _fit_text(self):
+        full = self._full_text
+        text = self.fontMetrics().elidedText(full, Qt.TextElideMode.ElideRight,
+                                            self.contentsRect().width())
+        super().setText(text)
+        self.setToolTip(f"<qt>{escape(full)}</qt>" if text != full else "")
+
+
 class MainWindow(ProfilesMixin, SessionTrackingMixin, DeathRecapTabMixin, AmbientFxMixin, DpsTabMixin, TimelineTabMixin, ConnectionMixin, SettingsTabMixin, VoiceTabMixin, AutomarkersTabMixin, UpdaterUiMixin, InstanceTabMixin, EnginesMixin, TriggersTabMixin, QMainWindow):
     _trig_update_signal    = pyqtSignal(object, str)   # button, ok or err payload
-    _upd_available_signal  = pyqtSignal(object)    # updater.Release, or None if up to date
+    _upd_available_signal  = pyqtSignal(object)    # updater.Release or None
     _upd_checkmsg_signal   = pyqtSignal(bool, str) # manual, feedback or empty text
     _upd_progress_signal   = pyqtSignal(int, str)  # -1 means indeterminate progress.
     _upd_done_signal       = pyqtSignal(bool, str) # installed_ok and message
     _cactbot_tl_signal     = pyqtSignal(str)       # fight tag
     _te_update_signal      = pyqtSignal(bool, str, bool)  # changed, message, manual
-    _callouts_ja_signal    = pyqtSignal(bool)      # whether translations changed
+    _callouts_ja_signal    = pyqtSignal(bool)      # whether the translation cache was refreshed
     _kokoro_dl_signal       = pyqtSignal(str)       # voice setup status
     _fflogs_signal          = pyqtSignal(int, object)    # Request number and FFLogs result.
 
@@ -295,7 +320,7 @@ class MainWindow(ProfilesMixin, SessionTrackingMixin, DeathRecapTabMixin, Ambien
         self._seq_runners: list[SequentialRunner] = []
         self._status_timers: list[StatusTimerRunner] = []
         self._ability_buffer: deque = deque(maxlen=MAX_ABILITY_LINES)
-        # Retain the full feed for export because the displayed log omits some effects.
+        # Keep recent unfiltered log lines for export.
         self._raw_capture: deque = deque(maxlen=MAX_RAW_CAPTURE)
 
         self._current_fight_tag: str = ""
@@ -308,13 +333,14 @@ class MainWindow(ProfilesMixin, SessionTrackingMixin, DeathRecapTabMixin, Ambien
 
         self._cactbot_reader: CactbotReader | None = None
         self._cactbot_mode: bool = False
+        self._callout_source_restored: bool = False
         # Distinguish deliberate reader shutdown from asynchronous page load failure.
         self._cactbot_teardown: bool = False
         self._callout_claimed: dict[str, float] = {}   # key to monotonic expiry
         # A popup may raise the severity of an earlier cactbotSay message.
-        self._pending_guests: dict[str, tuple] = {}
+        self._pending_guests: dict[str, tuple[QTimer, str, bool]] = {}
         # Guest severity must not alter local trigger claims.
-        self._guest_claim_sev: dict[str, str] = {}
+        self._guest_claims: dict[str, tuple[str, SpeechToken | None]] = {}
 
         self._triggevent: "TriggeventBridge | None" = None
         self._triggevent_mode: bool = False
@@ -349,9 +375,11 @@ class MainWindow(ProfilesMixin, SessionTrackingMixin, DeathRecapTabMixin, Ambien
         self._settings: dict = {}
         self._settings_load_warning = None
         self._load_settings()
+        self._startup_auto_connect_pending = bool(self._settings.get("auto_connect"))
         set_clock_format(self._settings.get("clock_format", "12"))
         self._pull_capture = PullCapture(_DATA_DIR / "pull_logs", self,
-                                         state_snapshot=self._ws.state_snapshot)
+                                         state_snapshot=self._ws.state_snapshot,
+                                         replay_context=self._ws.capture_context)
         self._pull_capture.context = lambda: (self._current_fight_tag, self._current_zone)
         self._ws.log_line.connect(self._pull_capture.on_log_line)
         self._ws.raw_message.connect(self._pull_capture.on_raw_message)
@@ -379,7 +407,7 @@ class MainWindow(ProfilesMixin, SessionTrackingMixin, DeathRecapTabMixin, Ambien
         port = parse_port(self._settings.get("plugin_port"))
         self._plugin_link = PluginLink(
             port=port if port is not None else DEFAULT_PORT, enabled=True)
-        self._plugin_link.status_changed.connect(self._on_plugin_link_status)
+        self._plugin_link.status_reported.connect(self._on_plugin_link_status)
         self._plugin_link.start()
         # The plugin interpolates, so four clock updates per second suffice.
         self._plugin_tick_timer = QTimer(self)
@@ -463,36 +491,41 @@ class MainWindow(ProfilesMixin, SessionTrackingMixin, DeathRecapTabMixin, Ambien
         set_jp_neural(self._settings.get("jp_neural_enabled", False),
                       self._settings.get("jp_neural_voice", "jf_alpha"))
 
-        if self._settings.get("auto_connect"):
-            # The user may already have connected manually.
-            QTimer.singleShot(
-                500, lambda: None if self._connected else self._toggle_connection())
+        if self._startup_auto_connect_pending:
+            self._after_startup(500, self._auto_connect_on_startup)
 
         # Start engines after UI construction, including automarkers without callouts.
         if TriggeventBridge.is_available():
-            QTimer.singleShot(900, self._reconcile_triggevent_engine)
+            self._after_startup(900, self._reconcile_triggevent_engine)
         else:
-            QTimer.singleShot(1200, self._note_triggevent_unavailable)
-        # Restore the selected callout source without stopping the automarker engine.
-        if self._settings.get("cactbot_enabled") and CactbotReader.is_available():
-            QTimer.singleShot(950, lambda: self._on_cactbot_toggled(True))
-        else:
-            QTimer.singleShot(950, lambda: self._set_triggers_enabled(True))
+            self._after_startup(1200, self._note_triggevent_unavailable)
+
+        self._after_startup(950, self._restore_callout_source)
 
         try:
             if self._settings.get("auto_check_updates", True):
-                QTimer.singleShot(2500, lambda: self._start_update_check(manual=False))
+                self._after_startup(2500, lambda: self._start_update_check(manual=False))
         except Exception as exc:  # noqa: BLE001
             print(f"[NyaaTriggers] update check scheduling failed: "
                   f"{exc!r}", file=sys.stderr)
 
-        QTimer.singleShot(2800, self._refresh_callouts_ja_async)
+        self._after_startup(2800, self._refresh_callouts_ja_async)
 
         if self._settings.get("triggevent_auto_update", False):
-            QTimer.singleShot(3000, self._maybe_update_triggevent)
+            self._after_startup(3000, self._maybe_update_triggevent)
 
         self._init_ambient_fx()
 
+    def _auto_connect_on_startup(self) -> None:
+        if not self._startup_auto_connect_pending:
+            return
+        self._startup_auto_connect_pending = False
+        if self._settings.get("auto_connect") and not self._connected:
+            self._toggle_connection()
+
+    def _toggle_connection(self) -> None:
+        self._startup_auto_connect_pending = False
+        super()._toggle_connection()
 
     def event(self, ev):
         t = ev.type()
@@ -598,10 +631,9 @@ class MainWindow(ProfilesMixin, SessionTrackingMixin, DeathRecapTabMixin, Ambien
         self._conn_btn.clicked.connect(self._toggle_connection)
         conn.addWidget(self._conn_btn)
 
-        self._status_lbl = QLabel(_("● Disconnected"))
+        self._status_lbl = _ConnectionStatusLabel(_("● Disconnected"))
         self._status_lbl.setStyleSheet("color:#f38ba8; font-weight:bold;")
-        conn.addWidget(self._status_lbl)
-        conn.addStretch()
+        conn.addWidget(self._status_lbl, 1)
         content_col.addLayout(conn)
 
         self._engine_status_bar = QWidget()
@@ -645,7 +677,7 @@ class MainWindow(ProfilesMixin, SessionTrackingMixin, DeathRecapTabMixin, Ambien
         self._chk_updates_btn.setMaximumWidth(160)
         self._chk_updates_btn.clicked.connect(self._check_for_updates)
         upd_row.addWidget(self._chk_updates_btn)
-        # Source builds rebuild the engine. Frozen builds download the published jar.
+        # Manual updates use the published jar for frozen installs or missing build prerequisites.
         self._te_update_btn = QPushButton(_("Update Triggevent Engine"))
         self._te_update_btn.clicked.connect(self._on_te_update_clicked)
         upd_row.addWidget(self._te_update_btn)
@@ -1272,22 +1304,32 @@ class MainWindow(ProfilesMixin, SessionTrackingMixin, DeathRecapTabMixin, Ambien
         self._save_triggers()
         self._update_fight_controls()
 
-    def _flush_guest(self, loc: str, severity: str, key: str) -> None:
-        speak(loc, reading=self._reading_for(loc))
-        self._emit_alert(loc, severity)
+    def _flush_guest(self, loc: str, severity: str, key: str, timeline_only: bool) -> None:
+        token = None
+        if timeline_only:
+            # Queued cues can outlive their dedup claim.
+            tokens = getattr(self, "_timeline_speech_tokens", None)
+            if tokens is None:
+                tokens = self._timeline_speech_tokens = WeakSet()
+            token = SpeechToken()
+            tokens.add(token)
         self._callout_claimed[key] = time.monotonic() + _CALLOUT_CLAIM_S
-        self._guest_claim_sev[key] = severity
+        self._guest_claims[key] = (severity, token)
+        speak(loc, reading=self._reading_for(loc), validity=token)
+        self._emit_alert(loc, severity)
 
     def _flush_guest_deferred(self, loc: str, key: str,
                               timer: "QTimer") -> None:
-        entry = self._pending_guests.pop(key, None)
+        entry = self._pending_guests.get(key)
         timer.deleteLater()
-        if entry is None:    # claimed or cleared while the timer was in flight
+        if entry is None or entry[0] is not timer:
             return
-        _timer, severity = entry
-        if self._callout_claimed.get(key, 0.0) > time.monotonic():
+        del self._pending_guests[key]
+        if (getattr(self, "_triggevent_stopping", False)
+                or self._callout_claimed.get(key, 0.0) > time.monotonic()):
             return
-        self._flush_guest(loc, severity, key)
+        _timer, severity, timeline_only = entry
+        self._flush_guest(loc, severity, key, timeline_only)
 
 
     def _fire(self, t: Trigger, fields: dict | None = None) -> None:
@@ -1301,6 +1343,12 @@ class MainWindow(ProfilesMixin, SessionTrackingMixin, DeathRecapTabMixin, Ambien
             return (template.replace("{source}", values.get("source", ""))
                     .replace("{target}", values.get("target", ""))
                     .replace("{count}", values.get("count", "")))
+        token = None
+        if t.tts_text or t.sound_file:
+            tokens = getattr(self, "_local_speech_tokens", None)
+            if tokens is None:
+                tokens = self._local_speech_tokens = {}
+            token = tokens.setdefault(t.id, SpeechToken())
         if t.tts_text:
             # Localize before substituting tokens. Test calls use sample fields.
             template = self._localized_callout(t)
@@ -1308,14 +1356,14 @@ class MainWindow(ProfilesMixin, SessionTrackingMixin, DeathRecapTabMixin, Ambien
             text = expand(template)
             spoken = expand(reading)
             # Display kanji and provide a kana reading for speech engines that need it.
-            speak(text, speed=t.speed, reading=spoken)
+            speak(text, speed=t.speed, reading=spoken, validity=token)
             self._claim_callout(text)
         if display_template:
             display = expand(display_template)
             self._claim_callout(display)
             self._emit_alert(display, "alarm" if t.interrupt else "info")
         if t.sound_file:
-            play_sound(t.sound_file)
+            play_sound(t.sound_file, validity=token)
 
     def _teardown_step(self, label: str, fn) -> None:
         """One cleanup failure must not skip later resources."""
@@ -1325,25 +1373,84 @@ class MainWindow(ProfilesMixin, SessionTrackingMixin, DeathRecapTabMixin, Ambien
             print(f"[NyaaTriggers] teardown {label} failed: {exc!r}",
                   file=sys.stderr)
 
-    def _stop_background_timers(self) -> None:
-        """Also used by update restarts that bypass closeEvent."""
+    def _suspend_speech_and_recovery(self, suspended: bool) -> None:
         step = self._teardown_step
-        self._triggevent_stopping = True
+        self._triggevent_stopping = suspended
+        self._triggernometry_retry_stopped = suspended
         recovery = getattr(self, "_triggevent_recovery", None)
         if recovery is not None:
-            step("triggevent recovery suspend", lambda: recovery.set_suspended(True))
-        self._triggernometry_retry_stopped = True
+            step("triggevent recovery suspension", lambda: recovery.set_suspended(suspended))
         retry = getattr(self, "_triggernometry_retry_timer", None)
-        if retry is not None:
+        if suspended and retry is not None:
             step("triggernometry retry timer stop", retry.stop)
+        if suspended:
+            step("callout dedup clear", lambda: self._clear_callout_dedup())
+        elif self.isActiveWindow():
+            step("fx timer restart", self._start_fx)
+        step("speech suspension", tts_suspend if suspended else tts_resume)
+        if not suspended and getattr(self, "_deferred_startup", None):
+            pending, self._deferred_startup = self._deferred_startup, []
+            for callback in pending:
+                self._after_startup(0, callback)
+
+    def _restore_triggernometry_after_abort(self) -> None:
+        from nyaatriggers.ui.engines import TriggernometryBridge
+        if not getattr(self, "_triggernometry_mode", False):
+            return
+        if (TriggernometryBridge is not None
+                and TriggernometryBridge.is_available()
+                and self._has_triggernometry_packs()):
+            self._ensure_triggernometry_bridge()
+            if getattr(self, "_connected", False):
+                self._set_triggernometry_enabled(True)
+        else:
+            self._triggernometry_mode = False
+
+    def _restore_after_aborted_exit(self) -> None:
+        """Restore speech, periodic timers, and background links when an exit aborts after teardown."""
+        self._exit_teardown_started = False
+        step = self._teardown_step
+        if getattr(self, "_cactbot_mode", False):
+            step("cactbot restart", lambda: self._set_cactbot_enabled(True, save=False))
+            if not self._cactbot_mode:
+                step("local callouts restore", lambda: self._set_triggers_enabled(True))
+
+        def restore_triggevent():
+            if self._triggevent_engine_needed():
+                self._ensure_triggevent_bridge()
+                self._triggevent_recovery.request_restart_on_connect()
+
+        step("triggevent recovery restore", restore_triggevent)
+        self._suspend_speech_and_recovery(False)
+        step("triggernometry restore", self._restore_triggernometry_after_abort)
+        if getattr(self, "_pull_capture", None) is not None:
+            step("pull capture restore", lambda: self._pull_capture.set_recording(
+                self._settings.get("triggevent_record_pulls", False)))
+        for name in ("_plugin_tick_timer", "_zone_redetect_timer",
+                     "_dps_timer", "_telesto_party_timer"):
+            timer = getattr(self, name, None)
+            if timer is not None:
+                step(f"{name} restart", timer.start)
+        if getattr(self, "_plugin_link", None) is not None and self._plugin_link.is_enabled():
+            step("_plugin_link restart", self._plugin_link.start)
+        if getattr(self, "_telesto_client", None) is not None:
+            step("_telesto_client restart", self._telesto_client.start)
+        reapply = getattr(self, "_reapply_committed_settings", None)
+        if reapply is not None:
+            step("committed settings reapply", reapply)
+
+    def _stop_background_timers(self, *, already_suspended=False) -> None:
+        """Also used by update restarts that bypass closeEvent."""
+        self._exit_teardown_started = True
+        if not already_suspended:
+            self._suspend_speech_and_recovery(True)
+        step = self._teardown_step
         step("recap import stop", lambda: self._stop_recap_import())
-        step("speech stop", tts_suspend)
         step("timeline stop", lambda: self._timeline.reset())
         step("telesto party timer stop", lambda: self._telesto_party_timer.stop())
-        step("mute timer stop", lambda: self._mute_timer.stop())
         step("plugin tick timer stop", lambda: self._plugin_tick_timer.stop())
         step("zone redetect timer stop", lambda: self._zone_redetect_timer.stop())
-        step("fx timer stop", lambda: self._fx_timer.stop())
+        step("fx timer stop", lambda: self._stop_fx())
         step("dps timer stop", lambda: self._dps_timer.stop())
         step("chain flush timer stop", lambda: self._umad_chain_flush_timer.stop())
         step("Accretion flush timer stop", lambda: self._umad_accretion_flush_timer.stop())
@@ -1353,27 +1460,93 @@ class MainWindow(ProfilesMixin, SessionTrackingMixin, DeathRecapTabMixin, Ambien
         step("tab filter timer stop", lambda: self._tab_filter_timer.stop())
         step("cactbot filter timer stop", lambda: self._cactbot_trig_filter_timer.stop())
 
+    def _clear_pending_exit_retry(self) -> None:
+        pending = getattr(self, "_pending_exit_retry", None)
+        self._pending_exit_retry = None
+        self._exit_retry_ticket = None
+        if pending is not None:
+            status_bar = getattr(self, "statusBar", None)
+            if status_bar is not None:
+                status_bar().clearMessage()
+
+    def _exit_saves_ready(self, retry=None, *, finalize=False,
+                          timeout: float = 0.0, allow_on_error: bool = False) -> bool:
+        self._exit_save_error = None
+        if not hasattr(self, "_dps_meter") and not getattr(self, "_dps_write_threads", []):
+            if retry is not None and getattr(self, "_pending_exit_retry", None) is not None:
+                self._clear_pending_exit_retry()
+            return True
+        try:
+            if finalize:
+                ready = self._finalize_live_encounter(timeout=timeout, finish_activity=False)
+            else:
+                ready = self._wait_for_dps_writes(timeout)
+        except Exception as exc:  # noqa: BLE001
+            self._exit_save_error = exc
+            print(f"[NyaaTriggers] exit save check failed: {exc!r}", file=sys.stderr)
+            if not allow_on_error:
+                return False
+            ready = not any(worker.is_alive() for worker in getattr(self, "_dps_write_threads", ()))
+        if ready:
+            if retry is not None and getattr(self, "_pending_exit_retry", None) is not None:
+                self._clear_pending_exit_retry()
+            self._report_dps_save_errors()
+            return True
+        if retry is not None:
+            already_scheduled = getattr(self, "_pending_exit_retry", None) is not None
+            self._pending_exit_retry = retry
+            if not already_scheduled:
+                ticket = self._exit_retry_ticket = object()
+                self.statusBar().showMessage(_("Waiting for DPS saves before closing..."))
+
+                def resume():
+                    callback = self._pending_exit_retry
+                    if callback is not None and self._exit_retry_ticket is ticket:
+                        self._clear_pending_exit_retry()
+                        callback()
+
+                QTimer.singleShot(100, resume)
+        return False
+
     def closeEvent(self, event) -> None:
+        if getattr(self, "_exit_warning_open", False):
+            event.ignore()
+            return
+        if getattr(self, "_windows_handoff_committed", False):
+            super().closeEvent(event)
+            return
+        if (getattr(self, "_quitting_for_handoff", False)
+                or getattr(self, "_install_in_flight", False)):
+            event.ignore()
+            return
+        if not self._exit_saves_ready(self.close, allow_on_error=True):
+            event.ignore()
+            return
         # Deferred lookups let partially constructed windows finish cleanup.
         step = self._teardown_step
         try:
-            step("ws disconnect", lambda: self._ws.disconnect_from())
-            step("pull capture finalize", lambda: self._pull_capture.close())
-            self._stop_background_timers()
-            step("chain flush timer stop", lambda: self._umad_chain_flush_timer.stop())
-            step("gaze flush timer stop", lambda: self._umad_gaze_flush_timer.stop())
-            step("ability filter timer stop", lambda: self._ability_filter_timer.stop())
-            step("clear status timers", lambda: self._clear_status_timers())
-            step("clear seq runners", lambda: self._clear_seq_runners())
-            step("settings save flush", lambda: self._flush_pending_settings_save())
-            step("meter encounter finalize", lambda: self._finalize_live_encounter())
-            step("cactbot reader stop", lambda: self._stop_cactbot_reader())
-            step("triggevent stop", lambda: self._stop_sidecar("_triggevent", wait=True))
-            step("triggernometry stop", lambda: self._stop_sidecar("_triggernometry", wait=True))
-            # Request both stops before joining to overlap shutdown waits.
-            step("telesto stop request", lambda: self._request_sidecar_stop("_telesto_client"))
-            step("plugin link stop request", lambda: self._request_sidecar_stop("_plugin_link"))
-            step("telesto stop join", lambda: self._join_sidecar("_telesto_client"))
-            step("plugin link stop join", lambda: self._join_sidecar("_plugin_link"))
+            if not getattr(self, "_exit_teardown_started", False):
+                self._stop_background_timers()
+                step("clear status timers", lambda: self._clear_status_timers())
+                step("clear seq runners", lambda: self._clear_seq_runners())
+                step("settings save flush", lambda: self._flush_pending_settings_save())
+                step("meter encounter finalize",
+                     lambda: self._finalize_live_encounter(timeout=0.0, close_activity=False))
+                step("ws disconnect", lambda: self._ws.disconnect_from())
+                step("pull capture finalize", lambda: self._pull_capture.close())
+                step("cactbot reader stop", lambda: self._stop_cactbot_reader())
+                step("triggevent stop", lambda: self._stop_sidecar("_triggevent", wait=True))
+                step("triggernometry stop", lambda: self._stop_sidecar("_triggernometry", wait=True))
+                # Request both stops before joining to overlap shutdown waits.
+                step("telesto stop request", lambda: self._request_sidecar_stop("_telesto_client"))
+                step("plugin link stop request", lambda: self._request_sidecar_stop("_plugin_link"))
+                step("telesto stop join", lambda: self._join_sidecar("_telesto_client"))
+                step("plugin link stop join", lambda: self._join_sidecar("_plugin_link"))
         finally:
-            super().closeEvent(event)
+            if self._exit_saves_ready(self.close, finalize=True, allow_on_error=True):
+                step("mute timer stop", lambda: self._mute_timer.stop())
+                if getattr(self, "_prog_sessions", None) is not None:
+                    step("prog sessions close", lambda: self._prog_sessions.close())
+                super().closeEvent(event)
+            else:
+                event.ignore()

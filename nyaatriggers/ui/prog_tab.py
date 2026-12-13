@@ -486,6 +486,10 @@ class ProgTab(QWidget):
             self.save_timer.start()
 
     def rename(self):
+        if (getattr(self.window, "_exit_teardown_started", False)
+                or getattr(self.window, "_windows_handoff_committed", False)
+                or getattr(self.window, "_triggevent_stopping", False)):
+            return
         if self.session is not None:
             self.session["name"] = self.name.text().strip() or self.session["zone"]
             if self.name.text() != self.session["name"]:
@@ -515,11 +519,9 @@ class ProgTab(QWidget):
         if answer != QMessageBox.StandardButton.Yes:
             return
         try:
-            self.sessions.delete(session)
+            warning = self.sessions.delete(session)
         except (OSError, ValueError) as exc:
             message = _("Could not delete the session:\n{error}").format(error=exc)
-            if isinstance(exc, OSError):
-                message += "\n\n" + _("Some death recaps may already have been removed. The session remains available.")
             QMessageBox.warning(self, _("Delete session"), message)
             self.tick()
             return
@@ -535,6 +537,9 @@ class ProgTab(QWidget):
         if context is not None and context[0] is session:
             self.window._show_recent_recaps()
         self.refresh()
+        if warning:
+            message = _("The session was deleted, but some saved death recaps could not be removed:\n{error}")
+            QMessageBox.warning(self, _("Delete session"), message.format(error=warning))
 
     def delete_pull(self, session=None, pull=None, *, parent=None):
         session = self.session if session is None else session
@@ -565,11 +570,11 @@ class ProgTab(QWidget):
             self._hidden_selection = session["id"], None
         context = self.window._recap_context
         if context is not None and context[0] is session:
-            if context[1] is pull:
+            index = next((i for i, candidate in enumerate(session["pulls"]) if candidate is context[1]), -1)
+            if context[1] is pull or index < 0:
                 self.window._show_recent_recaps()
             else:
-                self.window._show_pull_recaps(session, context[1], session["pulls"].index(context[1]) + 1,
-                                              navigate=False)
+                self.window._show_pull_recaps(session, context[1], index + 1, navigate=False)
         self.refresh()
         if warning:
             QMessageBox.warning(dialog_parent, _("Delete pull"),
@@ -577,12 +582,13 @@ class ProgTab(QWidget):
                                     error=warning))
         return True
 
-    def flush(self):
+    def flush(self, *, retry_pending: bool = True):
         self.save_timer.stop()
         if self.dirty is not None:
             self.sessions.save(self.dirty)
             self.dirty = None
-        self.sessions.flush_pending()
+        if retry_pending:
+            self.sessions.flush_pending()
 
     def refresh_milestones(self):
         rows = self.sessions.phase_progress(self.session["zone_id"]) if self.session else ()

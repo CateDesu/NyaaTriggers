@@ -741,6 +741,7 @@ class GrandCrossSpreads:
         if now - self._last_event > STALE_S:
             return self.flush(now)
         key = effect, actor
+        self._seen_gains.discard(key)
         if key in self._pending:
             self._pending.pop(key)
             if not self._pending and self._polarity_t <= self._pending_t:
@@ -772,6 +773,7 @@ class GrandCrossSpreads:
             for key, (_assignment, expires) in list(pair.items()):
                 if now >= expires:
                     pair.pop(key)
+                    self._seen_gains.discard(key)
         return self._advance()
 
     def needs_flush(self) -> bool:

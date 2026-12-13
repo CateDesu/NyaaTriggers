@@ -18,7 +18,8 @@ from pathlib import Path
 
 _REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(_REPO))
-from nyaatriggers.combatant_responses import CombatantResponses, extract_raw
+from nyaatriggers.combatant_responses import extract_raw
+from nyaatriggers.capture_replay import ReplayCombatants
 
 _DEFAULT_JAR = _REPO / "triggevent-core" / "target" / "triggevent-core.jar"
 
@@ -157,7 +158,7 @@ def main() -> int:
 
     def feed():
         first = None
-        responses = CombatantResponses()
+        responses = ReplayCombatants()
         try:
             for line in lines:
                 if stopped.is_set():
@@ -173,7 +174,7 @@ def main() -> int:
                 accepted = responses.normalize_line(line)
                 if accepted is None:
                     continue
-                proc.stdin.write(accepted + "\n")
+                proc.stdin.write(responses.engine_frame(accepted) + "\n")
                 proc.stdin.flush()
             stopped.wait(args.hold)
         except (OSError, ValueError) as exc:

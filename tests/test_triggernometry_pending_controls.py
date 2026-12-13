@@ -3,6 +3,7 @@ from copy import deepcopy
 import json
 import os
 from pathlib import Path
+from queue import Empty, Queue
 import shutil
 import threading
 import time
@@ -15,6 +16,7 @@ from PyQt6.QtCore import Qt
 from PyQt6.QtTest import QTest
 
 from nyaatriggers import app_common as ac
+from nyaatriggers import tts
 from nyaatriggers.telesto_client import TelestoClient
 from nyaatriggers.triggernometry_bridge import TriggernometryBridge
 from nyaatriggers.triggernometry_editor import PackDocument, xml_bytes
@@ -111,6 +113,69 @@ class TriggernometryPendingControlTests(unittest.TestCase):
         self.bridge.feed_log("00|2026-10-04T12:00:00Z|0038|Player|PENDING_" + label + "|test")
         self.wait_for(lambda: "Done " + label in self.spoken[start:])
         return self.spoken[start:]
+
+    def test_row_mute_cancels_only_its_queued_speech(self):
+        tree = ET.parse(CORE / "test" / "spike-script-pack.xml")
+        trigger = tree.find(".//Trigger")
+        actions = trigger.find("Actions")
+        actions[0].set("ExecScriptExpression",
+                       'int count; if (!int.TryParse(Triggernometry.Interpreter.StaticHelpers.GetScalarVariable('
+                       'false, "spikevar"), out count)) count = 41; '
+                       'Triggernometry.Interpreter.StaticHelpers.SetScalarVariable(false, "spikevar", '
+                       '(count + 1).ToString());')
+        actions[1].attrib.pop("ExecutionDelayExpression")
+        actions[1].set("Asynchronous", "False")
+        ET.SubElement(actions, "Action", OrderNumber="3", ActionType="UseTTS", Asynchronous="False",
+                      UseTTSTextExpression="unrelated ${var:spikevar}")
+        tree.write(self.packs / "queue.xml", encoding="utf-8")
+        self.start_bridge()
+        self.window._connected = True
+        self.bridge.playback.connect(self.window._on_triggernometry_tts)
+        self.bridge.set_replacements([{"find": "unrelated", "replace": "script computed"}])
+        key = "triggernometry:" + trigger.get("Id") + "#0"
+        pending = Queue()
+        played = []
+
+        def fire(expected_count):
+            self.bridge.feed_log("00|2026-10-04T12:00:00Z|0038|Player|SPIKESCRIPT|test")
+            self.wait_for(lambda: len(self.spoken) >= expected_count)
+            self.assertEqual(pending.qsize(), expected_count)
+
+        with patch.object(tts, "_queue", pending), patch.object(tts, "_ensure_worker"), \
+                patch.object(tts, "_MAX_CALLOUT_AGE_S", 120), \
+                patch.object(tts, "_pipeline", side_effect=lambda text, *_: played.append(text)):
+            fire(2)
+            self.assertEqual(self.spoken, ["script computed 42"] * 2)
+            self.window._toggle_engine_row(key, False)
+            fire(3)
+            self.window._toggle_engine_row(key, True)
+            fire(5)
+            self.bridge._dispatch({"t": "callout", "tts": "Legacy speech"}, self.bridge.generation())
+            get = pending.get
+            with patch.object(pending, "get", side_effect=lambda: get(block=False)):
+                with self.assertRaises(Empty):
+                    tts._worker_loop()
+        self.assertEqual(played, ["script computed 42", "script computed 43",
+                                  "script computed 44", "script computed 44", "Legacy speech"])
+
+    def test_telesto_change_during_combat_keeps_mutes_live_until_restart(self):
+        _, ids = self.pack(["RELAY"])
+        self.bridge.configure_telesto("http://127.0.0.1:1/", True)
+        self.start_bridge()
+        generation = self.bridge.generation()
+        self.window._in_game_combat = True
+        self.window._settings.update(telesto_enabled=True, telesto_uri="http://127.0.0.1:2/")
+        with patch.object(self.window._telesto_client, "request_party_members"):
+            self.window._apply_automark_state()
+        self.assertFalse(self.bridge._telesto.commands_enabled)
+        self.window._toggle_engine_row("triggernometry:" + ids["RELAY"], False)
+        self.assertEqual(self.fire("RELAY"), ["Done RELAY"])
+        self.assertEqual(self.bridge.generation(), generation)
+        self.window._on_in_combat(False, False)
+        self.assertGreater(self.bridge.generation(), generation)
+        self.assertEqual(self.bridge._telesto.uri, self.window._settings["telesto_uri"])
+        self.assertTrue(self.bridge._telesto.commands_enabled)
+        self.assertEqual(self.fire("RELAY"), ["Done RELAY"])
 
     def test_pending_pack_controls_wait_for_reload_and_then_apply_to_new_actions(self):
         labels = ("EDIT", "RESET", "REPLAY", "TOGGLE", "DISABLED")

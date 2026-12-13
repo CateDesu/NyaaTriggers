@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import faulthandler
 import os
+import stat
 import sys
 import threading
 import time
@@ -36,14 +37,33 @@ def _owner_only(path, flags):
     return os.open(path, flags, 0o600)
 
 
+def _tighten_log_permissions(path: Path) -> None:
+    if not hasattr(os, "fchmod"):
+        return
+    open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    for existing in (path, path.with_name(path.name + ".1")):
+        fd = None
+        try:
+            st = os.lstat(existing)
+            if not stat.S_ISREG(st.st_mode):
+                continue
+            fd = os.open(existing, open_flags)
+            if stat.S_ISREG(os.fstat(fd).st_mode):
+                os.fchmod(fd, 0o600)
+        except OSError:
+            pass
+        finally:
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+
 def open_private_log(path: Path):
     """Open a private log and tighten any existing retained generation."""
     log = open(path, "a", encoding="utf-8", errors="replace", opener=_owner_only)
-    for existing in (path, path.with_name(path.name + ".1")):
-        try:
-            os.chmod(existing, 0o600)
-        except OSError:
-            pass
+    _tighten_log_permissions(path)
     return log
 
 
@@ -92,13 +112,15 @@ def log_drop(site: str, detail: str, throttle_s: float = 1.0) -> None:
         _last[site] = now
         record_drop(site, detail)
         try:
+            rotated = False
             if _LOG_FILE.exists() and _LOG_FILE.stat().st_size > _MAX_BYTES:
                 rotate_one_generation(_LOG_FILE)
+                rotated = True
             with open(_LOG_FILE, "a", encoding="utf-8", errors="replace",
                       opener=_owner_only) as f:
                 f.write(f"DROP {datetime.now():%Y-%m-%d %H:%M:%S} [{site}] {detail}\n")
-            if not _perms_tightened:
-                os.chmod(_LOG_FILE, 0o600)
+            if not _perms_tightened or rotated:
+                _tighten_log_permissions(_LOG_FILE)
                 _perms_tightened = True
         except OSError:
             pass
@@ -110,13 +132,15 @@ def log_crash(text: str) -> None:
     global _perms_tightened
     with _lock:
         try:
+            rotated = False
             if _LOG_FILE.exists() and _LOG_FILE.stat().st_size > _MAX_BYTES:
                 rotate_one_generation(_LOG_FILE)
+                rotated = True
             with open(_LOG_FILE, "a", encoding="utf-8", errors="replace",
                       opener=_owner_only) as f:
                 f.write(text)
-            if not _perms_tightened:
-                os.chmod(_LOG_FILE, 0o600)
+            if not _perms_tightened or rotated:
+                _tighten_log_permissions(_LOG_FILE)
                 _perms_tightened = True
         except OSError:
             pass

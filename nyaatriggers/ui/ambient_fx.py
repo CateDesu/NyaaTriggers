@@ -21,6 +21,11 @@ class AmbientFxMixin:
         self._start_fx()
 
     def _start_fx(self) -> None:
+        if (not hasattr(self, "_fx_active")
+                or getattr(self, "_exit_teardown_started", False)
+                or getattr(self, "_windows_handoff_committed", False)
+                or getattr(self, "_triggevent_stopping", False)):
+            return
         if not self._fx_active:
             self._fx_active = True
             if self._fx_freeze_t is not None:
@@ -41,7 +46,7 @@ class AmbientFxMixin:
             self.update()
 
     def _stop_fx(self) -> None:
-        if self._fx_active:
+        if getattr(self, "_fx_active", False):
             self._fx_active = False
             self._fx_freeze_t = time.monotonic() - self._fx_start
             self._fx_timer.stop()

@@ -11,8 +11,8 @@ https://github.com/OverlayPlugin/cactbot
 These portions retain the Apache License 2.0. A copy of that license is bundled
 at fonts/LICENSE.txt. NyaaTriggers also supplies additional Japanese translations.
 
-The standard Qt widget translations are supplied by the installed Qt version.
-The release build includes its qtbase_ja.qm file in lang:
+The installed Qt version supplies widget and WebSocket translations.
+The release build includes qtbase_ja.qm and qtwebsockets_ja.qm in lang:
 https://github.com/qt/qttranslations
 
 Game metadata can be rebuilt with tools/build_game_locale.py using matching

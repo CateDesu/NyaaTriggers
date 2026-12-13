@@ -18,6 +18,10 @@ from nyaatriggers.app_common import _AbilityData, _atomic_write_json, _next_bad_
 _MAX_SETTINGS_BYTES = 4 << 20
 
 
+def _settings_bytes(settings: dict) -> bytes:
+    return ac._json_bytes(settings, indent=2, max_bytes=_MAX_SETTINGS_BYTES)
+
+
 class SettingsTabMixin:
     def _on_clock_format_changed(self):
         value = self._clock_format_combo.currentData()
@@ -77,7 +81,7 @@ class SettingsTabMixin:
                 else:
                     shutil.copy2(ac._SETTINGS_FILE, _next_bad_name(ac._SETTINGS_FILE))
                 self._settings_backup_pending = False
-            _atomic_write_json(ac._SETTINGS_FILE, self._settings, indent=2)
+            _atomic_write_json(ac._SETTINGS_FILE, self._settings, indent=2, max_bytes=_MAX_SETTINGS_BYTES)
             self._settings_save_failed = False
             return True
         except (OSError, TypeError, ValueError, RecursionError) as exc:
@@ -134,12 +138,25 @@ class SettingsTabMixin:
         name = name.strip()
         self._me_name = name
         self._settings["char_name"] = name
+        self._clear_stale_fflogs_result()
         self._save_settings()
         if hasattr(self, "_char_edit") and self._char_edit.text().strip() != name:
             self._char_edit.setText(name)
 
     def _on_char_name_changed(self) -> None:
+        if (getattr(self, "_exit_teardown_started", False)
+                or getattr(self, "_windows_handoff_committed", False)
+                or getattr(self, "_triggevent_stopping", False)):
+            return
         self._set_me_name(self._char_edit.text())
+
+    def _clear_stale_fflogs_result(self) -> None:
+        context = getattr(self, "_fflogs_request_context", None)
+        if context is not None and context != self._fflogs_context():
+            self._fflogs_request_id += 1
+            self._fflogs_request_context = None
+            if getattr(self, "_fflogs_lbl", None) is not None:
+                self._fflogs_lbl.clear()
 
     def _on_ui_language_changed(self, _idx: int) -> None:
         lang = self._ui_lang_combo.currentData() or "auto"
@@ -147,6 +164,8 @@ class SettingsTabMixin:
             return
         self._settings["ui_language"] = lang
         if not self._save_settings():
+            return
+        if getattr(self, "_install_in_flight", False):
             return
         if ac.QMessageBox.question(
                 self, _("Restart NyaaTriggers"),
@@ -255,7 +274,174 @@ class SettingsTabMixin:
                 or self._callouts_names_text_ja.get(t.name)
                 or t.name)
 
+    def _commit_pending_settings_edits(self) -> bool:
+        """Persist validated text/spinbox edits before shutdown without restarting sidecars."""
+        settings = getattr(self, "_settings", None)
+        if not isinstance(settings, dict):
+            return False
+        committed_keys = getattr(self, "_committed_teardown_keys", None)
+        if not isinstance(committed_keys, set):
+            committed_keys = set()
+            self._committed_teardown_keys = committed_keys
+        changed = False
+        char_edit = getattr(self, "_char_edit", None)
+        if char_edit is not None:
+            name = char_edit.text().strip()
+            if name != (settings.get("char_name") or ""):
+                self._me_name = name
+                settings["char_name"] = name
+                committed_keys.add("char_name")
+                changed = True
+        cactbot_edit = getattr(self, "_cactbot_url_edit", None)
+        if cactbot_edit is not None:
+            from nyaatriggers.cactbot_reader import DEFAULT_CACTBOT_URL
+            url = cactbot_edit.text().strip()
+            saved = settings.get("cactbot_url")
+            if url != (saved if isinstance(saved, str) else DEFAULT_CACTBOT_URL):
+                settings["cactbot_url"] = url
+                committed_keys.add("cactbot_url")
+                changed = True
+        port_edit = getattr(self, "_plugin_port_edit", None)
+        if port_edit is not None:
+            from nyaatriggers.plugin_link import DEFAULT_PORT, parse_port
+            raw = (port_edit.text() or "").strip()
+            port = parse_port(raw) if raw else DEFAULT_PORT
+            saved = parse_port(settings.get("plugin_port"))
+            if port is not None and port != (saved if saved is not None else DEFAULT_PORT):
+                settings["plugin_port"] = port
+                committed_keys.add("plugin_port")
+                changed = True
+        ff_id = getattr(self, "_fflogs_id_edit", None)
+        ff_secret = getattr(self, "_fflogs_secret_edit", None)
+        ff_server = getattr(self, "_fflogs_server_edit", None)
+        ff_region = getattr(self, "_fflogs_region_edit", None)
+        if all(w is not None for w in (ff_id, ff_secret, ff_server, ff_region)):
+            vals = {
+                "fflogs_client_id": ff_id.text().strip(),
+                "fflogs_client_secret": ff_secret.text().strip(),
+                "fflogs_server": ff_server.text().strip(),
+                "fflogs_region": ff_region.text().strip().upper(),
+            }
+            for key, val in vals.items():
+                if val:
+                    if settings.get(key) != val:
+                        settings[key] = val
+                        committed_keys.add("fflogs")
+                        changed = True
+                elif key in settings:
+                    del settings[key]
+                    committed_keys.add("fflogs")
+                    changed = True
+        uri_edit = getattr(self, "_automark_uri_edit", None)
+        if uri_edit is not None:
+            import urllib.parse
+            from nyaatriggers.telesto_client import DEFAULT_URI as DEFAULT_TELESTO_URI
+            uri = (uri_edit.text() or "").strip() or DEFAULT_TELESTO_URI
+            if uri != settings.get("telesto_uri", DEFAULT_TELESTO_URI):
+                try:
+                    parsed = urllib.parse.urlparse(uri)
+                    valid = (parsed.scheme in ("http", "https") and bool(parsed.hostname)
+                             and (parsed.port is None or 1 <= parsed.port <= 65535))
+                except ValueError:
+                    valid = False
+                if valid:
+                    settings["telesto_uri"] = uri
+                    committed_keys.add("telesto_uri")
+                    changed = True
+        venv_edit = getattr(self, "_venv_edit", None)
+        if venv_edit is not None:
+            from nyaatriggers.ui import voice_tab
+            path = venv_edit.text().strip()
+            saved = settings.get("venv_path")
+            try:
+                expected = saved if isinstance(saved, str) else str(voice_tab.resolve_voice_venv(""))
+            except (OSError, RuntimeError, ValueError):
+                expected = None
+            if path != expected:
+                try:
+                    voice_tab.resolve_voice_venv(path)
+                except (OSError, RuntimeError, ValueError):
+                    pass
+                else:
+                    settings["venv_path"] = path
+                    committed_keys.add("venv_path")
+                    changed = True
+        panel = getattr(self, "_native_automarkers_panel", None)
+        pending_fn = getattr(panel, "pending_integer_edits", None)
+        if callable(pending_fn):
+            current = settings.get("triggevent_automark_settings")
+            base = current if isinstance(current, dict) else {}
+            try:
+                edits = pending_fn(saved=base)
+            except TypeError:
+                edits = pending_fn()
+            if edits:
+                if any(key not in base or type(base[key]) is not type(val) or base[key] != val
+                       for key, val in edits.items()):
+                    updated = dict(base)
+                    updated.update(edits)
+                    settings["triggevent_automark_settings"] = updated
+                    committed_keys.add("native_automarks")
+                    changed = True
+        return changed
+
+    def _reapply_committed_settings(self) -> None:
+        """Apply settings committed during teardown if exit or handoff aborts."""
+        keys = getattr(self, "_committed_teardown_keys", None)
+        if not keys:
+            return
+        pending = set(keys)
+        keys.clear()
+        settings = getattr(self, "_settings", {})
+        if "plugin_port" in pending and getattr(self, "_plugin_link", None) is not None:
+            from nyaatriggers.plugin_link import DEFAULT_PORT, parse_port
+            port = parse_port(settings.get("plugin_port"))
+            self._plugin_link.set_port(port if port is not None else DEFAULT_PORT)
+        if "telesto_uri" in pending:
+            apply_fn = getattr(self, "_apply_automark_state", None)
+            if callable(apply_fn):
+                apply_fn()
+            telesto = getattr(self, "_telesto_client", None)
+            if telesto is not None:
+                telesto.ping()
+        elif "native_automarks" in pending:
+            apply_native = getattr(self, "_apply_native_automark_state", None)
+            if callable(apply_native):
+                apply_native()
+        if "native_automarks" in pending:
+            panel = getattr(self, "_native_automarkers_panel", None)
+            saved_am = settings.get("triggevent_automark_settings")
+            if panel is not None and isinstance(saved_am, dict):
+                sync = getattr(panel, "sync_committed_values", None)
+                if callable(sync):
+                    sync(saved_am)
+                else:
+                    panel._values.update(saved_am)
+        if "fflogs" in pending:
+            self._fflogs_request_id = getattr(self, "_fflogs_request_id", 0) + 1
+            if getattr(self, "_fflogs_lbl", None) is not None:
+                self._fflogs_lbl.clear()
+            update_fflogs = getattr(self, "_update_fflogs_visibility", None)
+            if callable(update_fflogs):
+                update_fflogs()
+        elif "char_name" in pending:
+            self._clear_stale_fflogs_result()
+        if "venv_path" in pending:
+            from nyaatriggers.ui import voice_tab
+            try:
+                voice_tab.set_venv_path(settings.get("venv_path", ""))
+            except (OSError, RuntimeError, ValueError):
+                pass
+        if ("cactbot_url" in pending and getattr(self, "_cactbot_mode", False)
+                and getattr(self, "_cactbot_reader", None) is not None
+                and self._cactbot_reader.is_active()):
+            self._stop_cactbot_reader()
+            self._set_cactbot_enabled(True, save=False)
+            if not self._cactbot_mode:
+                self._set_triggers_enabled(True)
+
     def _flush_pending_settings_save(self) -> None:
-        if self._settings_save_timer.isActive() or getattr(self, "_settings_save_failed", False):
+        committed = SettingsTabMixin._commit_pending_settings_edits(self)
+        if committed or self._settings_save_timer.isActive() or getattr(self, "_settings_save_failed", False):
             self._settings_save_timer.stop()
             self._save_settings()

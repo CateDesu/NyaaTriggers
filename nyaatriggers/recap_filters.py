@@ -130,3 +130,34 @@ def hidden_statuses(settings):
     if isinstance(saved, list):
         return {key for key in saved if isinstance(key, str)}
     return set(DEFAULT_HIDDEN_STATUSES)
+
+
+def status_key(status):
+    return str(status["id"]) if status.get("id") else "name:" + status["name"]
+
+
+def is_placeholder_status_name(name):
+    return not name or name.startswith(("Status ", "Unknown_", "_rsv_"))
+
+
+def collect_recap_statuses(known, death, *, by_id=False):
+    def remember(ident, name):
+        if by_id and (type(ident) is not int or not 0 < ident <= 65535):
+            return
+        status = {"id": ident, "name": name}
+        key = status_key(status)
+        previous = known.get(key)
+        if (previous is None or not previous["name"]
+                or (is_placeholder_status_name(previous["name"]) and not is_placeholder_status_name(name))):
+            known[key] = status
+
+    for status in death["statuses"]:
+        remember(status.get("id"), status["name"])
+    for event in death["events"]:
+        for key in ("statuses", "source_statuses"):
+            for status in event.get(key, []):
+                remember(status.get("id"), status["name"])
+        ident = event.get("status_id")
+        if type(ident) is int and ident > 0:
+            name = f"Status {ident:X}" if event["kind"] in ("dot", "hot") else event["name"]
+            remember(ident, name)

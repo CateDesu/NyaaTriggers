@@ -11,8 +11,8 @@ permissions:
 
 env:
   PYTHON_VERSION: '3.14.10'
-  LIBERICA_JRE_VERSION: '17.0.21+11'
-  JAVA_RUNTIME_VERSION: '17.0.21+11-LTS'
+  LIBERICA_JRE_VERSION: '17.0.21.1+5'
+  JAVA_RUNTIME_VERSION: '17.0.21.1+5-LTS'
 
 # Serialize per ref so main pushes supersede rolling builds while milestone tags finish.
 concurrency:
@@ -97,7 +97,7 @@ jobs:
       - name: Install Python dependencies
         run: |
           python -m pip install --upgrade pip==26.2.2
-          python -m pip install PyQt6==6.11.0 PyQt6-Qt6==6.11.2 PyQt6-WebEngine==6.11.0 PyQt6-WebEngine-Qt6==6.11.2 websockets==16.1.1 regex==2026.7.19 packaging==26.3 numpy==2.3.5
+          python -m pip install -r requirements.txt numpy==2.3.5
       - name: Run test suite
         env:
           QT_QPA_PLATFORM: offscreen
@@ -145,25 +145,35 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-      - name: Set up JDK 17 (Liberica)
-        uses: actions/setup-java@v4
+      - name: Download pinned Liberica JDK
+        run: |
+          version="${LIBERICA_JRE_VERSION/+/%2B}"
+          curl -fL --retry 3 --retry-all-errors -o "$RUNNER_TEMP/liberica-jdk.tar.gz" \
+            "https://github.com/bell-sw/Liberica/releases/download/$version/bellsoft-jdk$version-linux-amd64.tar.gz"
+
+      - name: Set up pinned Liberica JDK
+        uses: actions/setup-java@v6
         with:
-          distribution: liberica
+          distribution: jdkfile
           java-version: ${{ env.LIBERICA_JRE_VERSION }}
+          jdk-file: ${{ runner.temp }}/liberica-jdk.tar.gz
           cache: maven
+          cache-jdk: false
 
       - uses: actions/setup-python@v6
         with:
           python-version: ${{ env.PYTHON_VERSION }}
 
       - name: Build triggevent-core.jar
-        run: bash triggevent-core/build.sh
+        run: |
+          java -XshowSettings:properties -version 2>&1 | grep -F "java.runtime.version = $JAVA_RUNTIME_VERSION"
+          bash triggevent-core/build.sh
 
       - name: Verify engine recovery
         run: |
           sudo apt-get update && sudo apt-get install -y xvfb libegl1 libxkbcommon0 libgl1 mono-devel
           python -m pip install --upgrade pip==26.2.2
-          python -m pip install PyQt6==6.11.0 PyQt6-Qt6==6.11.2 websockets==16.1.1 regex==2026.7.19 packaging==26.3
+          python -m pip install PyQt6==6.12.1 PyQt6-Qt6==6.12.1 websockets==17.4 regex==2026.7.19 packaging==26.3
           python3 - <<'PY'
           import importlib.util
           from pathlib import Path
@@ -220,7 +230,7 @@ jobs:
           python3 -m tests test_connection_audit
 
       - name: Upload sidecar jar
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: triggevent-core-jar
           path: triggevent-core/target/triggevent-core.jar
@@ -281,7 +291,7 @@ jobs:
           PY
 
       - name: Upload Triggevent inventory seed
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: triggevent-seed
           path: |
@@ -308,7 +318,7 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip==26.2.2
-          python -m pip install PyQt6==6.11.0 PyQt6-Qt6==6.11.2 PyQt6-WebEngine==6.11.0 PyQt6-WebEngine-Qt6==6.11.2 piper-tts==1.6.0 pyinstaller==6.21.0 pillow==13.0.0 kokoro-onnx==0.4.7 regex==2026.7.19 websockets==16.1.1 packaging==26.3
+          python -m pip install -r requirements.txt piper-tts==1.6.0 pyinstaller==6.21.0 pillow==13.0.0 kokoro-onnx==0.4.7
 
       - name: Verify source updates on Windows
         run: python -m tests test_updater_integration
@@ -341,13 +351,13 @@ jobs:
         run: echo "483303e294947a3ec2f910ea96093d876e1640f5772e9d89e511d6c82c667286  voices/en_US-arctic-medium.onnx" | sha256sum -c
 
       - name: Download Triggevent sidecar jar
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: triggevent-core-jar
           path: triggevent-core/target
 
       - name: Download Triggevent inventory seed (best-effort)
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         continue-on-error: true
         with:
           name: triggevent-seed
@@ -480,7 +490,7 @@ jobs:
       - name: Install Python dependencies
         run: |
           python -m pip install --upgrade pip==26.2.2
-          python -m pip install PyQt6==6.11.0 PyQt6-Qt6==6.11.2 PyQt6-WebEngine==6.11.0 PyQt6-WebEngine-Qt6==6.11.2 piper-tts==1.6.0 pyinstaller==6.21.0 kokoro-onnx==0.4.7 regex==2026.7.19 websockets==16.1.1 packaging==26.3
+          python -m pip install -r requirements.txt piper-tts==1.6.0 pyinstaller==6.21.0 kokoro-onnx==0.4.7
 
       - name: Stamp rolling version into _VERSION
         if: needs.meta.outputs.rolling == 'true'
@@ -508,13 +518,13 @@ jobs:
         run: echo "483303e294947a3ec2f910ea96093d876e1640f5772e9d89e511d6c82c667286  voices/en_US-arctic-medium.onnx" | sha256sum -c
 
       - name: Download Triggevent sidecar jar
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: triggevent-core-jar
           path: triggevent-core/target
 
       - name: Download Triggevent inventory seed (best-effort)
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         continue-on-error: true
         with:
           name: triggevent-seed

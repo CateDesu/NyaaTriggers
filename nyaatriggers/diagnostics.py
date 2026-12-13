@@ -48,7 +48,7 @@ _ERROR_TYPES = frozenset(name for name, value in vars(builtins).items()
     "gg.xp.xivsupport.events.triggers.seq.SequentialTriggerTimeoutException",
 }
 _DROP_SITES = frozenset("""
-cactbot cactbot-inventory cooldown crash-log dispatch dispatch-budget dps-meter
+backup-sweep cactbot cactbot-inventory cooldown crash-log custom-triggevent dispatch dispatch-budget dps-meter
 dps-snapshot dps-store engine-chain engine-feed engine-parse engine-seq fflogs
 fflogs-api fflogs-token fight-catalog plugin-drop plugin-link plugin-tx
 plugin-tx-dps plugin-tx-tick pull-capture pull-observer redos save session-tracking
@@ -179,7 +179,8 @@ _SCHEMAS["recovery_state"] = {
                    "live", "restart", "buffer_overflow"),
     "reason": _enum("engine_start", "engine_exit", "requested", "connection", "disconnect",
                     "ready", "history_restore", "recovery_unsupported", "no_local_log",
-                    "history_unsupported", "invalid_world_state", "state_only", "unknown",
+                    "history_unsupported", "invalid_world_state", "world_boundary", "interleaved_state",
+                    "state_only", "unknown",
                     "queue_full", "checkpoint", "acknowledged", "catchup_unsupported",
                     "progress_timeout", "feed_overflow", "buffer_overflow", "reconnect"),
 }
@@ -204,18 +205,18 @@ _SETTING_COUNTS = {
     "engine_text_overrides": "engine_text_override_count",
 }
 _INTERNAL_MODULES = """
-__init__ app_common cactbot_reader combatant_responses convert_cactbot
+__init__ app_common cactbot_reader capture_replay combatant_responses convert_cactbot
 convert_event_trigger convert_triggernometry death_recap diagnostics dps_meter
-dps_store drop_log engine_build_info fflogs fight_catalog http_fetch instance_lock locale_util
-main_window paths plugin_link proc_env prog_phases prog_session pull_capture
+dps_store drop_log engine_build_info fflogs fight_catalog game_locale http_fetch instance_lock locale_util
+main_window paths plugin_link proc_env prog_phases prog_progress prog_session pull_capture
 recap_filters recap_log recap_store record_store sequential status_metadata
-status_timer telesto_client theme timeline_engine timeline_parser trigger_dialog
+status_timer telesto_client theme time_format timeline_engine timeline_parser trigger_conversion trigger_dialog
 trigger_engine trigger_profiles triggernometry_bridge triggernometry_dialog
 triggernometry_editor triggernometry_telesto triggevent_bridge triggevent_custom
 triggevent_dialog triggevent_recovery tts ui.__init__ ui.ambient_fx
 ui.automarkers_tab ui.connection ui.custom_triggevent ui.death_recap_tab ui.dps_tab
-ui.engines ui.instance_tab ui.profiles ui.prog_comparison ui.prog_tab ui.recap_browser ui.recap_widgets
-ui.session_tracking ui.settings_tab ui.timeline_tab ui.triggernometry_editor
+ui.engines ui.instance_tab ui.native_automarkers ui.profiles ui.prog_comparison ui.prog_tab ui.recap_browser ui.recap_widgets
+ui.session_tracking ui.settings_tab ui.timeline_tab ui.trigger_conversion ui.triggernometry_editor
 ui.triggers_tab ui.voice_tab umad_chains updater updater_ui voice_config ws_client
 """.split()
 _INTERNAL_FILES = frozenset({"main.py"} | {
@@ -345,7 +346,9 @@ def _clean_value(rule, value):
                     cleaned.append({"file": filename, "line": line})
             else:
                 cls = _clean_value("class", frame.get("class"))
-                method = _clean_value("identifier", frame.get("method"))
+                raw_method = frame.get("method")
+                method = (raw_method if type(raw_method) is str and raw_method in {"<init>", "<clinit>"}
+                          else _clean_value("identifier", raw_method))
                 if cls is not None and method is not None and method in _java_members(cls)[1]:
                     cleaned.append({"class": cls, "method": method, "line": line})
         return cleaned

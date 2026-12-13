@@ -308,7 +308,7 @@ public final class RecoveryVerification {
         dist.registerHandler(RawModifiedCallout.class, (c, e) -> calls.add(e.getDescription()));
         dist.registerHandler(SequentialTriggerFailedEvent.class, (c, e) -> failures.add(e.toString()));
         Instant boundary = ZonedDateTime.parse(lines.get(cut).split("\\|")[1]).toInstant();
-        // Leave time for slow history loading so the first live callouts are not stale.
+        // Leave time to replay the history before the first live callouts.
         Duration shift = Duration.between(boundary, Instant.now().plusSeconds(120));
         System.out.println("TIME_SHIFT " + shift.toMillis());
         var calloutId = TriggeventCore.class.getDeclaredMethod("calloutId", CalloutEvent.class);

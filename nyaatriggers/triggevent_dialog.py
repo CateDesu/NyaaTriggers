@@ -131,9 +131,12 @@ class CalloutStep(QGroupBox):
             return {"kind": "wait", **self.event.value()}
         if self.kind == "delay":
             return {"kind": "delay", "seconds": self.seconds.value()}
-        return {"kind": "callout", "condition": self.condition.currentData(),
-                "ids": self.ids.text().strip(), "text": self.text.text().strip(),
-                "otherwise": self.otherwise.text().strip()}
+        condition = self.condition.currentData()
+        conditional = condition != "always"
+        return {"kind": "callout", "condition": condition,
+                "ids": self.ids.text().strip() if conditional else "",
+                "text": self.text.text().strip(),
+                "otherwise": self.otherwise.text().strip() if conditional else ""}
 
 
 class TriggeventDialog(QDialog):

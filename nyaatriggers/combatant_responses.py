@@ -1,10 +1,13 @@
 from collections import OrderedDict
 import base64
 import json
+import re
 
 _MAX_PARTIAL_ROWS = 4096
 _MAX_PARTIAL_BYTES = 8 << 20
 _KINDS = {"allCombatants", "specificCombatants"}
+_BARE_ACT_LINE = re.compile(r"[0-9]+\|[0-9]{4}-[0-9]{2}-[0-9]{2}T[^|\r\n]+\|")
+_UNPARSED = object()
 
 
 def request_tag(kind, sequence, zone=None):
@@ -40,6 +43,50 @@ def extract_raw(data):
     return ""
 
 
+def engine_frame(message, data=_UNPARSED, *, raw=None):
+    """Normalize ordinary ACT envelopes for engine delivery."""
+    if data is _UNPARSED:
+        try:
+            data = json.loads(message)
+        except (ValueError, RecursionError):
+            data = None
+    if data is None:
+        raw = message.strip() if raw is None else raw
+        wrap = _BARE_ACT_LINE.match(raw)
+    elif isinstance(data, dict):
+        raw = extract_raw(data) if raw is None else raw
+        wrap = raw and "nyaa_cmd" not in data and (
+            data.get("type") != "LogLine" or data.get("rawLine") != raw)
+    else:
+        wrap = False
+    if wrap:
+        return json.dumps({"type": "LogLine", "rawLine": raw}, ensure_ascii=False)
+    return message
+
+
+def triggevent_player_frame(data):
+    kind = data.get("type")
+    if not isinstance(kind, str) or kind.lower() != "changeprimaryplayer":
+        return data
+    ident = data.get("charID")
+    name = data.get("charName")
+    if (kind == "ChangePrimaryPlayer" and type(ident) is int
+            and (name or not data.get("charname"))):
+        return data
+    if ident is None:
+        ident = data.get("charId")
+    if type(ident) not in (int, str):
+        return data
+    try:
+        ident = int(ident)
+    except ValueError:
+        return data
+    if not 0 <= ident <= 0xFFFFFFFF:
+        return data
+    return {**data, "type": "ChangePrimaryPlayer", "charID": ident,
+            "charName": str(name or data.get("charname") or "")}
+
+
 def _actor_id(row):
     if not isinstance(row, dict):
         return None
@@ -47,6 +94,20 @@ def _actor_id(row):
         return int(row.get("ID", row.get("id")))
     except (TypeError, ValueError, OverflowError):
         return None
+
+
+def _zone_boundary(raw):
+    fields = raw.split("|", 4)
+    if (len(fields) <= 3 or fields[0] != "01" or not fields[1].isascii()
+            or len(fields[1]) > 64 or len(fields[2]) > 8):
+        return None
+    try:
+        zone = int(fields[2], 16)
+    except ValueError:
+        return None
+    if 0 <= zone <= 0xFFFFFFFF:
+        return fields[1], zone, fields[3]
+    return None
 
 
 class CombatantResponses:
@@ -61,23 +122,21 @@ class CombatantResponses:
         self.zone_token = None
 
     def observe_raw(self, raw, sequence=0):
-        fields = raw.split("|", 4)
-        if (len(fields) <= 3 or fields[0] != "01" or not fields[1].isascii()
-                or len(fields[1]) > 64
-                or len(fields[2]) > 8):
+        parsed = _zone_boundary(raw)
+        if parsed is None:
             return
-        try:
-            zone = int(fields[2], 16)
-        except ValueError:
-            return
-        if not 0 <= zone <= 0xFFFFFFFF:
-            return
-        boundary = f"{fields[1]}|{zone}".encode("utf-8")
+        timestamp, zone, _name = parsed
+        boundary = f"{timestamp}|{zone}".encode("utf-8")
         self.zone_token = base64.urlsafe_b64encode(boundary).decode("ascii").rstrip("=")
         self._floor = max(self._floor, self._full_sequence, sequence,
                           max((row[0] for row in self._partials.values()), default=0))
         self._partials.clear()
         self._bytes = 0
+
+    def retire_through(self, sequence):
+        if sequence > self._floor:
+            self._floor = sequence
+            self._discard_through(sequence)
 
     def accept(self, data, sequence=0):
         """Return a canonical reply, the unchanged message, or None for a stale reply."""

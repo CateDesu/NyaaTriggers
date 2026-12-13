@@ -66,4 +66,7 @@ def reap(proc: subprocess.Popen) -> None:
             proc._nyaa_reaped = True
             runtime_dir = proc.__dict__.pop("_nyaa_runtime_dir", None)
             if runtime_dir is not None:
-                runtime_dir.cleanup()
+                try:
+                    runtime_dir.cleanup()
+                except OSError:
+                    pass

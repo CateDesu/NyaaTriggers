@@ -233,7 +233,7 @@ class EnginesMixin(CustomTriggeventMixin, TriggernometryEditorMixin, TriggerConv
         if self._triggevent is None:
             self._triggevent = TriggeventBridge(self)
             self._triggevent.callout.connect(self._on_triggevent_callout)
-            self._triggevent.tts.connect(self._on_triggevent_tts)
+            self._triggevent.playback.connect(self._on_triggevent_tts)
             self._triggevent.inventory.connect(self._on_triggevent_inventory)
             self._triggevent.automark_inventory.connect(self._receive_native_automark_inventory)
             self._triggevent.telesto.connect(self._on_telesto_status)
@@ -299,8 +299,22 @@ class EnginesMixin(CustomTriggeventMixin, TriggernometryEditorMixin, TriggerConv
             except OSError as exc:
                 ac.log_drop("save", f"native automarker inventory cache: {exc}")
 
+    def _after_startup(self, delay_ms: int, callback) -> None:
+        def run():
+            if getattr(self, "_windows_handoff_committed", False):
+                return
+            if (getattr(self, "_triggevent_stopping", False)
+                    or getattr(self, "_exit_teardown_started", False)):
+                if not hasattr(self, "_deferred_startup"):
+                    self._deferred_startup = []
+                self._deferred_startup.append(callback)
+                return
+            callback()
+
+        QTimer.singleShot(delay_ms, run)
+
     def _on_native_automarkers_ready(self, generation: int) -> None:
-        QTimer.singleShot(5000, lambda: self._check_native_automarkers_ready(generation))
+        self._after_startup(5000, lambda: self._check_native_automarkers_ready(generation))
 
     def _check_native_automarkers_ready(self, generation: int) -> None:
         if (_stale_gen(self._triggevent, generation)
@@ -337,7 +351,7 @@ class EnginesMixin(CustomTriggeventMixin, TriggernometryEditorMixin, TriggerConv
         self._update_automark_status_label()
 
     def _set_triggevent_enabled(self, enabled: bool) -> None:
-        """Change callouts without affecting engine lifecycle or native automarkers."""
+        """Change callout delivery and start the engine if needed for background processing."""
         if enabled and not TriggeventBridge.is_available():
             self._triggevent_mode = False
             print("[triggevent] unavailable (need Java 17 + triggevent-core.jar)",
@@ -345,10 +359,10 @@ class EnginesMixin(CustomTriggeventMixin, TriggernometryEditorMixin, TriggerConv
             return
         changed = self._triggevent_mode != bool(enabled)
         self._triggevent_mode = bool(enabled)
-        if changed and self._triggevent is not None:
-            self._triggevent.cancel_all_speech()
         self._reconcile_triggevent_engine()
         self._sync_custom_triggevent()
+        if changed and self._triggevent is not None:
+            self._triggevent.cancel_all_speech()
 
     def _on_engine_sidecar_status(self, src: str, active: bool, msg: str,
                                   gen: "int | None" = None) -> None:
@@ -441,13 +455,14 @@ class EnginesMixin(CustomTriggeventMixin, TriggernometryEditorMixin, TriggerConv
         record("ui_callout", gen=gen, channel="display", result="emitted")
         self._emit_alert(self._localize_text(text), severity)
 
-    def _triggevent_speak(self, text: str) -> None:
+    def _triggevent_speak(self, text: str, **speech_options) -> None:
         from nyaatriggers.diagnostics import record
         if not text:
             record("ui_callout", channel="speech", result="empty")
             return
         record("ui_callout", channel="speech", result="queued")
-        speak(self._localize_text(text), reading=self._reading_for(self._localize_text(text)))
+        localized = self._localize_text(text)
+        speak(localized, reading=self._reading_for(localized), **speech_options)
 
     def _ensure_triggernometry_bridge(self):
         if self._triggernometry is None:
@@ -458,7 +473,7 @@ class EnginesMixin(CustomTriggeventMixin, TriggernometryEditorMixin, TriggerConv
             self._triggernometry_retry_delay = 1000
             self._triggernometry_retry_stopped = getattr(self, "_triggernometry_retry_stopped", False)
             self._triggernometry.callout.connect(self._on_triggernometry_callout)
-            self._triggernometry.tts.connect(self._on_triggernometry_tts)
+            self._triggernometry.playback.connect(self._on_triggernometry_tts)
             self._triggernometry.sound.connect(self._on_triggernometry_sound)
             self._triggernometry.inventory.connect(self._on_triggernometry_inventory)
             self._triggernometry.feed_overflow.connect(
@@ -469,7 +484,6 @@ class EnginesMixin(CustomTriggeventMixin, TriggernometryEditorMixin, TriggerConv
             self._ws.status_changed.connect(self._on_triggernometry_connection)
             self._ws.combatants.connect(self._triggernometry.feed_combatants)  # positions/HP for ${_me}
             self._ws.primary_player.connect(self._triggernometry.feed_player)
-            self._ws.zone_changed.connect(self._triggernometry.feed_zone)       # zone changes -> ${_ffxivzoneid}
             self._apply_engine_overrides("triggernometry")
             self._triggernometry.set_disabled(self._triggernometry_disabled)
         return self._triggernometry
@@ -484,11 +498,11 @@ class EnginesMixin(CustomTriggeventMixin, TriggernometryEditorMixin, TriggerConv
             timer.stop()
             if active and message == "ready":
                 self._triggernometry_retry_delay = 1000
-        elif (self._triggernometry_mode and self._connected and not bridge.is_active()
-              and not timer.isActive()):
+        elif self._triggernometry_mode and self._connected and not bridge.is_active():
             self._triggernometry_retry_generation = generation
-            timer.start(self._triggernometry_retry_delay)
-            self._triggernometry_retry_delay = min(self._triggernometry_retry_delay * 2, 30000)
+            if not timer.isActive():
+                timer.start(self._triggernometry_retry_delay)
+                self._triggernometry_retry_delay = min(self._triggernometry_retry_delay * 2, 30000)
 
     def _retry_triggernometry_engine(self) -> None:
         bridge = self._triggernometry
@@ -516,14 +530,11 @@ class EnginesMixin(CustomTriggeventMixin, TriggernometryEditorMixin, TriggerConv
             self._set_triggernometry_enabled(True)
 
     def _set_triggernometry_enabled(self, enabled: bool) -> None:
-        if enabled:
-            if getattr(self, "_triggernometry_retry_stopped", False):
-                self._triggernometry_mode = True
-                return
-            if (TriggernometryBridge is None or not TriggernometryBridge.is_available()
-                    or not self._has_triggernometry_packs()):
-                self._triggernometry_mode = False
-                return
+        if enabled and getattr(self, "_triggernometry_retry_stopped", False):
+            self._triggernometry_mode = True
+            return
+        if (enabled and TriggernometryBridge is not None and TriggernometryBridge.is_available()
+                and self._has_triggernometry_packs()):
             try:
                 br = self._ensure_triggernometry_bridge()
                 br.configure_telesto(self._settings.get("telesto_uri"),
@@ -554,26 +565,19 @@ class EnginesMixin(CustomTriggeventMixin, TriggernometryEditorMixin, TriggerConv
                         and (self._current_zone or self._current_zone_id)):
                     br.feed_zone(self._current_zone_id, self._current_zone)
                 self._ws.set_combatant_polling(True)
+                return
             except Exception as exc:  # noqa: BLE001
-                self._triggernometry_mode = False
-                timer = getattr(self, "_triggernometry_retry_timer", None)
-                if timer is not None:
-                    timer.stop()
-                if self._triggernometry is not None:
-                    self._triggernometry.stop()
                 print(f"[triggernometry] failed to enable: {exc!r}", file=sys.stderr)
-        else:
-            self._triggernometry_mode = False
-            timer = getattr(self, "_triggernometry_retry_timer", None)
-            if timer is not None:
-                timer.stop()
-            if self._triggernometry is not None:
-                self._triggernometry.stop()
-            try:
-                # Keep combatant polling active when UMAD chains need role information.
-                self._ws.set_combatant_polling(bool(self._umad_chain_enabled))
-            except Exception:  # noqa: BLE001
-                pass
+        self._triggernometry_mode = False
+        timer = getattr(self, "_triggernometry_retry_timer", None)
+        if timer is not None:
+            timer.stop()
+        if self._triggernometry is not None:
+            self._triggernometry.stop()
+        try:
+            self._ws.set_combatant_polling(False)
+        except Exception:  # noqa: BLE001
+            pass
 
     def _on_triggernometry_callout(self, text: str, severity: str,
                                    gen: "int | None" = None) -> None:
@@ -583,10 +587,11 @@ class EnginesMixin(CustomTriggeventMixin, TriggernometryEditorMixin, TriggerConv
             return
         self._emit_alert(self._localize_text(text), severity)
 
-    def _triggernometry_speak(self, text: str) -> None:
+    def _triggernometry_speak(self, text: str, **speech_options) -> None:
         if not text:
             return
-        speak(self._localize_text(text), reading=self._reading_for(self._localize_text(text)))
+        localized = self._localize_text(text)
+        speak(localized, reading=self._reading_for(localized), **speech_options)
 
     def _has_triggernometry_packs(self) -> bool:
         try:
@@ -760,12 +765,32 @@ class EnginesMixin(CustomTriggeventMixin, TriggernometryEditorMixin, TriggerConv
         self._cactbot_btn.setStyleSheet(
             "font-weight:bold; color:%s;" % ("#a6e3a1" if on else "#f38ba8"))
 
-    def _on_cactbot_toggled(self, checked: bool) -> None:
+    def _restore_callout_source(self, *, save: bool = True) -> None:
+        if getattr(self, "_callout_source_restored", False):
+            return
+        self._callout_source_restored = True
+        if self._settings.get("cactbot_enabled") and CactbotReader.is_available():
+            if save:
+                self._on_cactbot_toggled(True)
+            else:
+                self._on_cactbot_toggled(True, save=False)
+        else:
+            if save:
+                self._set_triggers_enabled(True)
+            else:
+                self._set_triggers_enabled(True, save=False)
+
+    def _on_cactbot_toggled(self, checked: bool, *, save: bool = True) -> None:
+        self._callout_source_restored = True
         self._set_cactbot_enabled(checked, save=False)
         # Mute local callouts only after cactbot starts, restoring them on stop or failure.
-        self._set_triggers_enabled(not self._cactbot_mode)
+        self._set_triggers_enabled(not self._cactbot_mode, save=save)
 
     def _on_cactbot_url_changed(self) -> None:
+        if (getattr(self, "_exit_teardown_started", False)
+                or getattr(self, "_windows_handoff_committed", False)
+                or getattr(self, "_triggevent_stopping", False)):
+            return
         url = self._cactbot_url_edit.text().strip()
         saved = self._settings.get("cactbot_url")
         if url == (saved if isinstance(saved, str) else DEFAULT_CACTBOT_URL):
@@ -954,8 +979,6 @@ class EnginesMixin(CustomTriggeventMixin, TriggernometryEditorMixin, TriggerConv
             dset.add(tid)
         self._apply_engine_disabled(src)
         self._persist_engine_disabled(src)
-        if src == "cactbot":
-            self._sync_cactbot_list_checkstate(tid)
         self._update_fight_controls()
 
     def _edit_engine_row(self, key: str) -> None:
@@ -1082,18 +1105,18 @@ class EnginesMixin(CustomTriggeventMixin, TriggernometryEditorMixin, TriggerConv
         dlg.deleteLater()
         return text, accepted
 
-    def _sync_cactbot_list_checkstate(self, tid: str) -> None:
+    def _sync_cactbot_list_checkstate(self, disabled) -> None:
         lst = getattr(self, "_cactbot_trig_list", None)
         if lst is None:
             return
-        disabled = tid in self._cactbot_disabled
-        for i in range(lst.count()):
-            it = lst.item(i)
-            if it.data(Qt.ItemDataRole.UserRole) == tid:
-                lst.blockSignals(True)
-                it.setCheckState(Qt.CheckState.Unchecked if disabled else Qt.CheckState.Checked)
-                lst.blockSignals(False)
-                break
+        was_blocked = lst.blockSignals(True)
+        try:
+            for i in range(lst.count()):
+                item = lst.item(i)
+                ident = item.data(Qt.ItemDataRole.UserRole)
+                item.setCheckState(Qt.CheckState.Unchecked if ident in disabled else Qt.CheckState.Checked)
+        finally:
+            lst.blockSignals(was_blocked)
 
     def _persist_engine_disabled(self, src: str) -> None:
         key = {"cactbot": "cactbot_disabled_triggers",
@@ -1103,11 +1126,14 @@ class EnginesMixin(CustomTriggeventMixin, TriggernometryEditorMixin, TriggerConv
         self._save_settings()
 
     def _apply_engine_disabled(self, src: str) -> None:
-        if src == "cactbot" and self._cactbot_reader is not None:
-            self._cactbot_reader.set_disabled_triggers(self._engine_disabled["cactbot"])
+        if src == "cactbot":
+            disabled = self._engine_disabled["cactbot"]
+            if self._cactbot_reader is not None:
+                self._cactbot_reader.set_disabled_triggers(disabled)
+            self._sync_cactbot_list_checkstate(disabled)
         elif src == "triggevent" and getattr(self, "_triggevent", None) is not None:
-            self._triggevent.set_disabled(self._engine_disabled["triggevent"])
             self._sync_custom_triggevent()
+            self._triggevent.set_disabled(self._engine_disabled["triggevent"])
         elif (src == "triggernometry" and getattr(self, "_triggernometry", None) is not None
               and not getattr(self, "_triggernometry_reload_pending", False)):
             self._triggernometry.set_disabled(self._engine_disabled["triggernometry"])
@@ -1245,16 +1271,25 @@ class EnginesMixin(CustomTriggeventMixin, TriggernometryEditorMixin, TriggerConv
         engine_available = (TriggernometryBridge is not None
                             and TriggernometryBridge.is_available())
         if TriggernometryBridge is not None and _tn_packs_dir is not None:
-            from nyaatriggers.triggernometry_editor import matching_import, occupied_import_ids, pack_backup_path, parse_xml, prepare_import, validate_native
+            from nyaatriggers.triggernometry_editor import (
+                matching_import, pack_backup_path, pack_import_identities, parse_xml, prepare_import, validate_native,
+            )
             existing = None
             try:
                 try:
                     packs = _tn_packs_dir()
                     src = Path(path)
-                    existing = matching_import(packs, src, xml_bytes)
-                    xml_bytes = prepare_import(
-                        xml_bytes, occupied_ids=occupied_import_ids(packs, existing),
-                        previous=existing[1] if existing is not None else None)
+                    raw_xml = xml_bytes
+                    existing = matching_import(packs, src, raw_xml)
+
+                    def prepare():
+                        occupied, previous = pack_import_identities(packs, existing)
+                        groups = {}
+                        prepared = prepare_import(raw_xml, occupied_ids=occupied, previous=previous,
+                                                  snapshot_groups=groups)
+                        return prepared, groups
+
+                    xml_bytes, groups = prepare()
                     old_rows = speech_rows(parse_xml(existing[1])) if existing is not None else []
                     new_rows = speech_rows(parse_xml(xml_bytes))
                     if engine_available and (existing is None or existing[1] != xml_bytes):
@@ -1266,7 +1301,7 @@ class EnginesMixin(CustomTriggeventMixin, TriggernometryEditorMixin, TriggerConv
                             .format(path=existing[0]))
                         if answer != ac.QMessageBox.StandardButton.Yes:
                             return
-                        if matching_import(packs, src, xml_bytes) != existing:
+                        if matching_import(packs, src, raw_xml) != existing or prepare() != (xml_bytes, groups):
                             raise ValueError(_("This pack changed during import. Try importing it again."))
                 except (ValueError, RecursionError) as exc:
                     ac.QMessageBox.critical(self, _("Import Triggernometry"), str(exc))
@@ -1303,9 +1338,10 @@ class EnginesMixin(CustomTriggeventMixin, TriggernometryEditorMixin, TriggerConv
                     return
 
         if staged:
-            self._update_triggernometry_pack_inventory(old_rows, new_rows, directory=packs)
+            self._update_triggernometry_pack_inventory(old_rows, new_rows, directory=packs,
+                                                      imported=(target, xml_bytes, groups))
 
-        # Convert simple triggers only when the sidecar cannot run the pack.
+        # Import converted triggers locally when the native pack cannot be used.
         engine_path = staged and engine_available
         added: list[Trigger] = []
         if not engine_path:

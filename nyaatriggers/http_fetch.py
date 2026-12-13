@@ -5,6 +5,8 @@ import socket
 import sys
 import threading
 import time
+import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -136,6 +138,11 @@ def open_response(request, timeout: float, deadline: float):
     http_connection = connection_type(http.client.HTTPConnection)
     https_connection = connection_type(http.client.HTTPSConnection)
 
+    url = request.full_url if hasattr(request, "full_url") else str(request)
+    scheme = urllib.parse.urlsplit(url).scheme.lower()
+    if scheme not in ("http", "https"):
+        raise ValueError(f"Unsupported URL scheme: {scheme or 'missing'}")
+
     class HttpHandler(urllib.request.HTTPHandler):
         def http_open(self, req):
             return self.do_open(http_connection, req)
@@ -144,7 +151,14 @@ def open_response(request, timeout: float, deadline: float):
         def https_open(self, req):
             return self.do_open(https_connection, req, context=self._context)
 
-    opener = urllib.request.build_opener(HttpHandler(), HttpsHandler())
+    class HttpRedirectHandler(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            target_scheme = urllib.parse.urlsplit(newurl).scheme.lower()
+            if target_scheme not in ("http", "https"):
+                raise urllib.error.URLError(f"Blocked redirect to unsupported scheme: {target_scheme}")
+            return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+    opener = urllib.request.build_opener(HttpHandler(), HttpsHandler(), HttpRedirectHandler())
 
     def acquire():
         response = None

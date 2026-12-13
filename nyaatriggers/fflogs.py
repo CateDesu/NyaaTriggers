@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import math
 import re
 import socket
 import threading
@@ -12,6 +13,7 @@ import urllib.error
 import urllib.request
 
 from nyaatriggers.drop_log import log_drop
+from nyaatriggers.game_locale import unique_zone_name, zone_names
 from nyaatriggers.http_fetch import open_response
 
 TOKEN_URL = "https://www.fflogs.com/oauth/token"
@@ -21,6 +23,8 @@ _MAX_RESPONSE_BYTES = 8 << 20
 # Per-byte socket timeouts need separate total and stall deadlines.
 _READ_STALL_S = 15
 _RESPONSE_DEADLINE_S = 60
+_DIFFICULTY = re.compile(r"\b(chaotic|easy|extreme|hard|savage|ultimate|unreal)\b")
+_ZONE_WORD = re.compile(r"[^\W_]+(?:-[^\W_]+)*")
 
 
 def _unblock_reader(resp) -> None:
@@ -178,7 +182,7 @@ class FflogsClient:
         return None
 
     def _zone_id(self, zone_name: str) -> "tuple[int, str] | None":
-        """Find the closest zone by exact name, substring, then token superset."""
+        """Match by exact name, substring, then the largest set of zone tokens in the requested name."""
         with FflogsClient._zones_lock:
             if FflogsClient._zones_cache is None:
                 data = self._graphql(_ZONES_QUERY)
@@ -200,15 +204,18 @@ class FflogsClient:
         for z in zones:
             if z["name"].casefold() == wanted:
                 return z["id"], z["name"]
-        for z in zones:
-            if wanted in z["name"].casefold():
-                return z["id"], z["name"]
-        # Match floor names within tier names, preferring the most specific difficulty.
-        wanted_tokens = set(re.findall(r"[a-z0-9]+", wanted))
+        # Preserve difficulty and whole tier names such as Light-heavyweight.
+        wanted_tokens = set(_ZONE_WORD.findall(wanted))
+        difficulty = _DIFFICULTY.findall(wanted)
         best, best_len = None, 0
         for z in zones:
-            tokens = set(re.findall(r"[a-z0-9]+", z["name"].casefold()))
-            if tokens and tokens <= wanted_tokens and len(tokens) > best_len:
+            name = z["name"].casefold()
+            if _DIFFICULTY.findall(name) != difficulty:
+                continue
+            tokens = set(_ZONE_WORD.findall(name))
+            if wanted in name and wanted_tokens <= tokens:
+                return z["id"], z["name"]
+            if tokens <= wanted_tokens and len(tokens) > best_len:
                 best, best_len = z, len(tokens)
         if best is not None:
             return best["id"], best["name"]
@@ -216,10 +223,18 @@ class FflogsClient:
 
     @staticmethod
     def _num(value) -> "float | None":
+        if isinstance(value, bool):
+            return None
         try:
-            return float(value)
+            v = float(value)
         except (TypeError, ValueError):
             return None
+        return v if math.isfinite(v) else None
+
+    @classmethod
+    def _percent(cls, value) -> "float | None":
+        v = cls._num(value)
+        return v if v is not None and 0.0 <= v <= 100.0 else None
 
     def fetch_best(self, char_name: str, server_slug: str, region: str,
                    zone_name: str) -> "dict | None":
@@ -230,8 +245,11 @@ class FflogsClient:
     def _fetch_best(self, char_name: str, server_slug: str, region: str,
                     zone_name: str) -> "dict | None":
         try:
-            if not (char_name and server_slug and region and zone_name):
+            if not (char_name and server_slug and region and zone_name
+                    and str(char_name).strip() and str(server_slug).strip()
+                    and str(region).strip() and str(zone_name).strip()):
                 return None
+            zone_name = unique_zone_name(zone_names(), zone_name.strip()) or zone_name
             zone = self._zone_id(zone_name)
             if zone is None:
                 return None
@@ -253,37 +271,46 @@ class FflogsClient:
                 return None
 
             percent = amount = None
+            matched_encounter = False
             entries = rankings.get("rankings")
             if isinstance(entries, list):
                 wanted = str(zone_name).strip().casefold()
                 best = None
+                best_has_data = False
                 for entry in entries:
                     if not isinstance(entry, dict):
                         continue
                     encounter = entry.get("encounter")
                     if not isinstance(encounter, dict):
                         encounter = {}
-                    enc_name = str(encounter.get("name") or "")
+                    enc_name = str(encounter.get("name") or "").strip()
                     if enc_name.casefold() == wanted:
                         best = entry
                         break
-                    if best is None and wanted and wanted in enc_name.casefold():
-                        best = entry
+                    if wanted and wanted in enc_name.casefold():
+                        e_pct = self._percent(entry.get("rankPercent"))
+                        e_amt = self._num(entry.get("bestAmount"))
+                        has_data = e_pct is not None or (e_amt is not None and e_amt > 0)
+                        if best is None or (not best_has_data and has_data):
+                            best = entry
+                            best_has_data = has_data
                 if best is not None:
-                    percent = self._num(best.get("rankPercent"))
+                    matched_encounter = True
+                    percent = self._percent(best.get("rankPercent"))
                     amount = self._num(best.get("bestAmount"))
-            if percent is None and amount is None:
-                percent = self._num(rankings.get("rankPercent"))
-                amount = self._num(rankings.get("bestAmount"))
-            if percent is None:
-                stars = rankings.get("allStars")
-                if isinstance(stars, list):
-                    vals = [self._num(s.get("rankPercent"))
-                            for s in stars if isinstance(s, dict)]
-                    vals = [v for v in vals if v is not None]
-                    if vals:
-                        percent = max(vals)
-            if percent is None and amount is None:
+            if not matched_encounter:
+                if percent is None and amount is None:
+                    percent = self._percent(rankings.get("rankPercent"))
+                    amount = self._num(rankings.get("bestAmount"))
+                if percent is None:
+                    stars = rankings.get("allStars")
+                    if isinstance(stars, list):
+                        vals = [self._percent(s.get("rankPercent"))
+                                for s in stars if isinstance(s, dict)]
+                        vals = [v for v in vals if v is not None]
+                        if vals:
+                            percent = max(vals)
+            if percent is None and (amount is None or amount <= 0):
                 return None
             return {"percent": percent, "amount": amount, "zone": zone_label}
         except Exception as exc:  # noqa: BLE001

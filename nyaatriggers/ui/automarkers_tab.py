@@ -55,7 +55,7 @@ class AutomarkersTabMixin:
             enabled=bool(self._settings.get("telesto_enabled", False)))
         self._telesto_client.status_changed.connect(self._on_telesto_client_status)
         self._telesto_client.start()
-        QTimer.singleShot(1200, self._telesto_client.ping)
+        self._after_startup(1200, self._telesto_client.ping)
         self._telesto_party_timer = QTimer(self)
         self._telesto_party_timer.setInterval(10_000)
         self._telesto_party_timer.timeout.connect(self._refresh_telesto_party)
@@ -1307,6 +1307,10 @@ class AutomarkersTabMixin:
         AutomarkersTabMixin._apply_native_automark_state(self)
 
     def _on_automark_uri_changed(self) -> None:
+        if (getattr(self, "_exit_teardown_started", False)
+                or getattr(self, "_windows_handoff_committed", False)
+                or getattr(self, "_triggevent_stopping", False)):
+            return
         uri = (self._automark_uri_edit.text() or "").strip() or DEFAULT_TELESTO_URI
         if uri == self._settings.get("telesto_uri", DEFAULT_TELESTO_URI):
             return
@@ -1430,7 +1434,9 @@ class AutomarkersTabMixin:
         bridge = getattr(self, "_triggernometry", None)
         if bridge is not None:
             changed = bridge.configure_telesto(self._settings.get("telesto_uri"), enabled)
-            if changed and getattr(self, "_triggernometry_mode", False):
+            if (changed and getattr(self, "_triggernometry_mode", False) and bridge.is_active()
+                    and not getattr(self, "_in_game_combat", False)
+                    and not getattr(self, "_triggernometry_retry_stopped", False)):
                 self._set_triggernometry_enabled(False)
                 self._set_triggernometry_enabled(True)
         if enabled:
@@ -1540,6 +1546,10 @@ class AutomarkersTabMixin:
             AutomarkersTabMixin._apply_native_automark_state(self)
 
     def _on_native_automark_setting_changed(self, ident: str, value) -> None:
+        if (getattr(self, "_exit_teardown_started", False)
+                or getattr(self, "_windows_handoff_committed", False)
+                or getattr(self, "_triggevent_stopping", False)):
+            return
         if ident == "native_umad":
             self._settings["native_umad_enabled"] = bool(value)
         else:

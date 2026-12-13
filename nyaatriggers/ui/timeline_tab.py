@@ -42,7 +42,7 @@ class TimelineTabMixin:
         if not (getattr(self, "_local_enabled", True)
                 and getattr(self, "_global_local_on_flag", True)):
             return
-        self._emit_guest_callout(text, "info")
+        self._emit_guest_callout(text, "info", timeline=True)
 
     def _on_seq_complete(self, runner: SequentialRunner, captured: dict) -> None:
         trigger = runner.trigger
@@ -105,9 +105,13 @@ class TimelineTabMixin:
             self._timeline.resume(pending)
 
     def _load_timeline_for_zone(self, zone: str, *, preserve_time: bool = False) -> None:
+        is_active = getattr(self._timeline, "is_active", None)
+        was_active = (not preserve_time) and callable(is_active) and bool(is_active())
+        self._cactbot_timeline_retry = ""
         if not preserve_time:
             self._timeline.reset()
         fight = ""
+        cb = ()
         from_cactbot = False
         try:
             local_fight, _unused = self._fight_tag_for_zone(zone) if zone else ("", "")
@@ -162,6 +166,8 @@ class TimelineTabMixin:
         except Exception as exc:  # noqa: BLE001
             ac.log_drop("timeline", f"{zone!r} load failed: {exc!r}")
             if preserve_time:
+                if cb:
+                    self._cactbot_timeline_retry = fight
                 return
             self._timeline.clear()
             self._timeline_reset_on_combat_end = False
@@ -170,12 +176,23 @@ class TimelineTabMixin:
             fight = ""
         self._timeline_fight = fight
         self._timeline_from_cactbot = from_cactbot
+        will_send_timeline = (
+            not getattr(self, "_awaiting_zone_metadata", False)
+            and (getattr(self, "_cactbot_mode", False)
+                 or (getattr(self, "_local_enabled", True)
+                     and getattr(self, "_global_local_on_flag", True)))
+        )
+        if (was_active and will_send_timeline
+                and not (callable(is_active) and is_active())):
+            send_clear = getattr(self._plugin_link, "send_clear", None)
+            if callable(send_clear):
+                send_clear(keep_dps=True)
         self._push_timeline_to_plugin()
         if getattr(self, "_pending_timeline_events", None):
             self._resume_timeline_events()
 
     def _fetch_cactbot_timeline(self, tag: str, rel: str) -> None:
-        """Fetch each tag once into the writable cache, leaving bundled timelines untouched."""
+        """Allow one fetch at a time per tag into the writable cache."""
         if not rel:
             return
         # Workers remove fetch entries from another thread, so lock membership changes.
