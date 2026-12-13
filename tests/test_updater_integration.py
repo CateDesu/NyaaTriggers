@@ -18,7 +18,7 @@ class GitRepoCase(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory(prefix="nyaa update test ")
         self.addCleanup(temporary.cleanup)
-        self.root = Path(temporary.name)
+        self.root = Path(temporary.name).resolve()
         self.origin = self.root / "origin"
         self.clone = self.root / "installed program"
         self.origin.mkdir()
@@ -198,7 +198,7 @@ class WindowsUpdateRecoveryTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory(prefix="nyaa win recovery ")
         self.addCleanup(temporary.cleanup)
-        self.root = Path(temporary.name)
+        self.root = Path(temporary.name).resolve()
         self.dest = self.root / "NyaaTriggers"
         self.dest.mkdir()
         (self.dest / "NyaaTriggers.exe").write_bytes(b"old-exe")
@@ -213,6 +213,211 @@ class WindowsUpdateRecoveryTests(unittest.TestCase):
         (app_root / "_internal" / "runtime.bin").write_bytes(b"new-rt")
         (staging / updater._STAGING_OWNER).write_text(str(self.dest), encoding="utf-8")
         return staging, app_root
+
+    def test_helper_only_accepts_its_recorded_sibling_and_phase(self):
+        staging, app = self._staging()
+        other = self.root / "Other"
+        other.mkdir()
+        fs_root = Path(self.root.anchor)
+        self.assertIsNone(updater._update_staging_dir(fs_root, fs_root / ".nyaa-update-root" / "NyaaTriggers"))
+        with patch.object(updater, "install_kind", return_value="frozen-windows"), \
+                patch.object(updater, "install_dir", return_value=app):
+            destination = updater.windows_helper_destination
+            self.assertEqual(destination(str(self.dest), repair=False), self.dest)
+            for bad in (str(other), str(self.dest / ".." / self.dest.name), self.dest.name,
+                        str(self.dest) + "\n", str(self.root / "missing")):
+                with self.subTest(bad=bad), self.assertRaises(ValueError):
+                    destination(bad, repair=False)
+            owner = staging / updater._STAGING_OWNER
+            repair = staging / updater._REPAIR_OWNER
+            owner.rename(repair)
+            self.assertEqual(destination(str(self.dest), repair=True), self.dest)
+            with self.assertRaises(ValueError):
+                destination(str(self.dest), repair=False)
+            for target in (staging, app, self.root, self.root / "..", fs_root):
+                repair.write_text(str(target), encoding="utf-8")
+                with self.subTest(target=target), self.assertRaises(ValueError):
+                    destination(str(target), repair=True)
+            if os.name == "posix":
+                linked_dest = self.root / "Linked"
+                linked_dest.symlink_to(self.dest)
+                repair.write_text(str(self.dest), encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    destination(str(linked_dest), repair=True)
+                repair.write_text(str(linked_dest), encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    destination(str(linked_dest), repair=True)
+                target_owner = self.root / "owner-target"
+                target_owner.write_text(str(self.dest), encoding="utf-8")
+                for link in ("symlink_to", "hardlink_to"):
+                    repair.unlink()
+                    getattr(repair, link)(target_owner)
+                    with self.subTest(link=link), self.assertRaises(ValueError):
+                        destination(str(self.dest), repair=True)
+        self.assertEqual(list(other.iterdir()), [])
+
+    def test_windows_executable_must_be_a_single_regular_filename(self):
+        self.assertTrue(updater._valid_windows_exe_name("My Program.EXE"))
+        for name in ("../app.exe", r"..\app.exe", "app:other.exe", "NUL.exe", "NUL .exe",
+                     ".exe", "   .exe", "app\n.exe", "app\x7f.exe", None):
+            with self.subTest(name=name):
+                self.assertFalse(updater._valid_windows_exe_name(name))
+
+    def test_main_apply_and_repair_helpers_validate_arguments_and_case_compatibility(self):
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        import sys
+        import threading
+        prev_excepthook, prev_thread_hook = sys.excepthook, threading.excepthook
+        import main
+        sys.excepthook, threading.excepthook = prev_excepthook, prev_thread_hook
+
+        staging, app = self._staging()
+        other = self.root / "Other"
+        other.mkdir()
+        staged_exe = app / "NyaaTriggers.exe"
+
+        with patch.object(updater, "install_kind", return_value="frozen-windows"), \
+                patch.object(updater, "install_dir", return_value=app), \
+                patch.object(main.sys, "executable", str(staged_exe)):
+            with patch.object(updater, "finish_windows_update") as finish:
+                argv = [str(staged_exe), "--apply-update", "--dest", str(self.dest),
+                        "--staging", str(app), "--pid", "4321", "--exe-name", "nyaatriggers.exe"]
+                with patch.object(main.sys, "argv", argv):
+                    self.assertTrue(main._maybe_finish_windows_update())
+                finish.assert_called_once_with(self.dest, app, 4321, "NyaaTriggers.exe")
+
+            for bad_argv in (
+                [str(staged_exe), "--apply-update", "--dest", str(self.dest),
+                 "--staging", str(app), "--pid", "4321", "--exe-name", "other.exe"],
+                [str(staged_exe), "--apply-update", "--dest", str(self.dest),
+                 "--staging", str(app), "--pid", "4321", "--exe-name", ""],
+                [str(staged_exe), "--apply-update", "--dest", str(other),
+                 "--staging", str(app), "--pid", "4321", "--exe-name", "NyaaTriggers.exe"],
+                [str(staged_exe), "--apply-update", "--dest", str(self.dest),
+                 "--staging", str(staging), "--pid", "4321", "--exe-name", "NyaaTriggers.exe"],
+                [str(staged_exe), "--apply-update", "--dest", str(self.dest),
+                 "--staging", str(app), "--pid", "0", "--exe-name", "NyaaTriggers.exe"],
+            ):
+                with self.subTest(bad_argv=bad_argv), \
+                        patch.object(updater, "finish_windows_update") as finish, \
+                        patch.object(main.sys, "argv", bad_argv):
+                    self.assertTrue(main._maybe_finish_windows_update())
+                    finish.assert_not_called()
+            self.assertEqual(list(other.iterdir()), [])
+            self.assertFalse((self.dest / "nyaatriggers.log").exists())
+
+            with patch.object(updater, "finish_windows_update", side_effect=RuntimeError("boom")), \
+                    patch.object(main.sys, "argv", [
+                        str(staged_exe), "--apply-update", "--dest", str(self.dest),
+                        "--staging", str(app), "--pid", "4321", "--exe-name", "NyaaTriggers.exe"]):
+                self.assertTrue(main._maybe_finish_windows_update())
+            self.assertIn("APPLY-UPDATE FAILED", (self.dest / "nyaatriggers.log").read_text(encoding="utf-8"))
+
+            with patch.object(updater, "repair_windows_update", return_value=True) as repair_fn:
+                with patch.object(main.sys, "argv", [
+                    str(staged_exe), "--repair-update", "--dest", str(self.dest),
+                    "--caller-pid", "99", "--caller-created", "12345"]):
+                    self.assertEqual(main._maybe_repair_windows_update(), 1)
+                repair_fn.assert_not_called()
+
+                (staging / updater._STAGING_OWNER).rename(staging / updater._REPAIR_OWNER)
+                with patch.object(main.sys, "argv", [
+                    str(staged_exe), "--repair-update", "--dest", str(self.dest),
+                    "--caller-pid", "99", "--caller-created", "12345"]):
+                    self.assertEqual(main._maybe_repair_windows_update(), 0)
+                repair_fn.assert_called_once_with(self.dest, caller_pid=99, caller_created=12345)
+
+    def test_windows_staging_release_and_cleanup_handle_existing_owner_and_links(self):
+        staging, app = self._staging()
+        (staging / updater._REPAIR_OWNER).write_text(str(self.dest), encoding="utf-8")
+        updater._release_windows_staging(self.dest, app)
+        self.assertFalse((staging / updater._REPAIR_OWNER).exists())
+        self.assertEqual((staging / updater._STAGING_OWNER).read_text(encoding="utf-8"), str(self.dest))
+
+        if os.name == "posix":
+            from nyaatriggers import drop_log
+            target = self.root / "protected"
+            payload = b"x" * (drop_log._MAX_BYTES + 16)
+            target.write_bytes(payload)
+            target.chmod(0o644)
+
+            linked_log = self.dest / updater._UPDATE_LOG_NAME
+            linked_log.symlink_to(target)
+            updater._log_update(self.dest, "should not touch target")
+            self.assertEqual(target.read_bytes(), payload)
+
+            linked_drop = self.dest / "nyaatriggers.log"
+            linked_drop.symlink_to(target)
+            with patch.object(drop_log, "_LOG_FILE", linked_drop):
+                drop_log.log_crash("should not rotate or write\n")
+            self.assertTrue(linked_drop.is_symlink())
+            self.assertFalse(linked_drop.with_name(linked_drop.name + ".1").exists())
+            self.assertEqual(target.read_bytes(), payload)
+            self.assertEqual(target.stat().st_mode & 0o777, 0o644)
+
+            owner = staging / updater._STAGING_OWNER
+            owner.unlink()
+            owner_target = self.root / "aged-owner"
+            owner_target.write_text(str(self.dest), encoding="utf-8")
+            old_time = 1.0
+            os.utime(owner_target, (old_time, old_time))
+            owner.symlink_to(owner_target)
+            updater.cleanup_old_backups(self.dest)
+            self.assertTrue(staging.exists())
+
+            from nyaatriggers import diagnostics
+            diag_target = self.root / "diag-target"
+            diag_payload = b"d" * (diagnostics._MAX_BYTES + 16)
+            diag_target.write_bytes(diag_payload)
+            diag_link = self.dest / "diagnostics.log"
+            diag_link.hardlink_to(diag_target)
+            with patch.object(diagnostics, "_LOG_FILE", diag_link):
+                diagnostics.record("app_start", version="1.0", frozen=False)
+            self.assertFalse(diag_link.with_name("diagnostics.log.1").exists())
+            self.assertEqual(diag_target.read_bytes(), diag_payload)
+
+    def test_staged_update_failure_transitions_to_repair_and_restores_previous_build(self):
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        import sys
+        import threading
+        prev_excepthook, prev_thread_hook = sys.excepthook, threading.excepthook
+        import main
+        sys.excepthook, threading.excepthook = prev_excepthook, prev_thread_hook
+
+        staging, app = self._staging()
+        staged_exe = app / "NyaaTriggers.exe"
+
+        with patch.object(updater, "install_kind", return_value="frozen-windows"), \
+                patch.object(updater, "install_dir", return_value=app), \
+                patch.object(main.sys, "executable", str(staged_exe)), \
+                patch.object(updater, "_wait_for_pid_exit", return_value=True), \
+                patch.object(updater, "_windows_binary_occupied", side_effect=[False, True, False]), \
+                patch.object(updater, "_relaunch_and_verify", side_effect=[False, True]):
+            apply_argv = [str(staged_exe), "--apply-update", "--dest", str(self.dest),
+                          "--staging", str(app), "--pid", "4321", "--exe-name", "nyaatriggers.exe"]
+            with patch.object(main.sys, "argv", apply_argv):
+                self.assertTrue(main._maybe_finish_windows_update())
+            self.assertFalse((staging / updater._STAGING_OWNER).exists())
+            self.assertTrue((staging / updater._REPAIR_OWNER).is_file())
+            self.assertTrue((self.dest / updater._WINDOWS_PENDING).is_file())
+            self.assertTrue((self.dest / updater._WINDOWS_REPAIR).is_file())
+            self.assertEqual((self.dest / "NyaaTriggers.exe").read_bytes(), b"new-exe")
+
+            with patch.object(updater, "finish_windows_update") as finish, \
+                    patch.object(main.sys, "argv", apply_argv):
+                self.assertTrue(main._maybe_finish_windows_update())
+                finish.assert_not_called()
+
+            repair_argv = [str(staged_exe), "--repair-update", "--dest", str(self.dest)]
+            with patch.object(main.sys, "argv", repair_argv):
+                self.assertEqual(main._maybe_repair_windows_update(), 0)
+            self.assertEqual((self.dest / "NyaaTriggers.exe").read_bytes(), b"old-exe")
+            self.assertEqual((self.dest / "_internal" / "runtime.bin").read_bytes(), b"old-rt")
+            self.assertFalse((self.dest / updater._WINDOWS_PENDING).exists())
+            self.assertFalse((self.dest / updater._WINDOWS_REPAIR).exists())
+            self.assertFalse((self.dest / "RECOVER.txt").exists())
+            self.assertTrue((staging / updater._STAGING_OWNER).is_file())
+            self.assertFalse((staging / updater._REPAIR_OWNER).exists())
 
     def test_boot_witness_cleanup_removes_authored_recover_note(self):
         data = {"exe": "NyaaTriggers.exe",

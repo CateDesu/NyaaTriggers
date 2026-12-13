@@ -9,6 +9,8 @@ import sys
 import time
 from uuid import NAMESPACE_URL, UUID, uuid5
 
+from nyaatriggers.paths import configured_directory, managed_directory, open_private_file
+
 if os.name == "nt":
     import msvcrt
 
@@ -71,13 +73,12 @@ def _windows_local_app_data() -> Path:
             ole.CoTaskMemFree(path)
 
 
-def instance_cache_root() -> Path:
+def instance_cache_root(*children: str) -> Path:
     if os.name == "nt":
-        return _windows_local_app_data() / "cache"
+        return managed_directory(_windows_local_app_data(), "cache", *children)
     if sys.platform == "darwin":
-        return Path.home() / "Library" / "Caches"
-    cache = Path(os.environ.get("XDG_CACHE_HOME", ""))
-    return cache if cache.is_absolute() else Path.home() / ".cache"
+        return managed_directory(Path.home() / "Library" / "Caches", *children)
+    return configured_directory("XDG_CACHE_HOME", Path.home() / ".cache", *children)
 
 
 def _try_lock(fd):
@@ -101,17 +102,16 @@ def _try_lock(fd):
 class InstanceLock:
     def __init__(self, directory, cache=None):
         identity = os.path.normcase(str(Path(directory).resolve()))
-        if cache is None:
-            cache = instance_cache_root()
-        self.path = Path(cache) / "NyaaTriggers" / "instances" / (
-            uuid5(NAMESPACE_URL, identity).hex + ".lock")
+        folders = ("NyaaTriggers", "instances")
+        parent = instance_cache_root(*folders) if cache is None else Path(cache).joinpath(*folders)
+        self.path = parent / (uuid5(NAMESPACE_URL, identity).hex + ".lock")
         self._fd = None
 
     def acquire(self, timeout=2.0):
         if self._fd is not None:
             return True
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        fd = os.open(self.path, os.O_CREAT | os.O_RDWR, 0o600)
+        fd = open_private_file(self.path, os.O_CREAT | os.O_RDWR)
         deadline = time.monotonic() + timeout
         try:
             while True:

@@ -13,15 +13,14 @@ import subprocess
 import sys
 import tempfile
 import threading
-import time
 from pathlib import Path
 
-from nyaatriggers.paths import bundle_bases as _bundle_bases
+from nyaatriggers.paths import bundle_bases as _bundle_bases, configured_directory, engine_config_dir
 
 from PyQt6.QtCore import QObject, QUrl, pyqtSignal
 
 from nyaatriggers import proc_env
-from nyaatriggers.drop_log import log_drop, open_private_log, rotate_one_generation
+from nyaatriggers.drop_log import log_drop, open_private_log, rotate_one_generation, should_rotate
 from nyaatriggers.tts import SpeechToken
 from nyaatriggers.trigger_engine import apply_replacements
 from nyaatriggers.triggernometry_telesto import TriggernometryTelesto
@@ -108,19 +107,13 @@ def _make_bundled_mono_executable() -> None:
 
 
 def _rundata_dir() -> Path:
-    if os.name == "nt":
-        # An empty APPDATA must fall back to home rather than the current directory.
-        root = Path(os.environ.get("APPDATA") or Path.home())
-    else:
-        root = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config"))
-    d = root / "nyaatriggers" / "triggernometry-core"
+    d = engine_config_dir("triggernometry-core")
     d.mkdir(parents=True, exist_ok=True)
     return d
 
 
 def _packs_dir() -> Path:
-    env = os.environ.get("NYAA_TRIGGERNOMETRY_PACKS")
-    d = Path(env) if env else (_rundata_dir().parent / "triggernometry-packs")
+    d = configured_directory("NYAA_TRIGGERNOMETRY_PACKS", lambda: engine_config_dir("triggernometry-packs"))
     d.mkdir(parents=True, exist_ok=True)
     return d
 
@@ -147,11 +140,8 @@ def _log(msg: str) -> None:
     try:
         import time
         with _LOG_LOCK:
-            try:
-                if p.exists() and p.stat().st_size > (1 << 20):
-                    rotate_one_generation(p)
-            except OSError:
-                pass
+            if should_rotate(p):
+                rotate_one_generation(p)
             with open_private_log(p) as fh:
                 fh.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')}  {msg}\n")
     except Exception:  # noqa: BLE001

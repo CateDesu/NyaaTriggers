@@ -33,9 +33,7 @@ from nyaatriggers.status_timer import StatusTimerRunner
 from nyaatriggers.timeline_engine import TimelineEngine
 from nyaatriggers.cactbot_reader import CactbotReader
 from nyaatriggers.triggevent_bridge import TriggeventBridge
-from nyaatriggers.telesto_client import _actor_int
 from nyaatriggers.plugin_link import DEFAULT_PORT, PluginLink, parse_port
-from nyaatriggers.umad_chains import parse_compound as _parse_compound
 from nyaatriggers import theme
 from nyaatriggers.time_format import set_clock_format
 from nyaatriggers.ui.ambient_fx import AmbientFxMixin
@@ -60,9 +58,7 @@ from nyaatriggers.ui.triggers_tab import TriggersTabMixin
 from nyaatriggers.app_common import (
     MAX_ABILITY_LINES, MAX_RAW_CAPTURE, _CALLOUT_CLAIM_S, _C_EN, _C_NAME,
     _C_TTS, _C_TEXT, _DATA_DIR, _DISCORD_URL, _DISPLAY_VERSION, _GITHUB_URL, _HEADERS,
-    _PIPER_VOICES_URL, _UMAD_AUTOMARK_PRESET, _VERSION, _as_strdict, _as_strset,
-    _as_text_overrides, _compile_phrase_patterns, _next_bad_name, _sweep_stale_update_parts,
-    canonical_zone_name,
+    _PIPER_VOICES_URL, _as_strset,
 )
 
 class _WrappingLayout(QLayout):

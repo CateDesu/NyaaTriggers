@@ -1,8 +1,56 @@
+import errno
+import os
+import re
+import stat
 import sys
 import sysconfig
+from collections.abc import Callable
 from pathlib import Path
 
 from nyaatriggers.voice_config import voice_config_ok
+
+
+def open_private_file(path, flags):
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        pass
+    else:
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink > 1:
+            raise OSError(errno.EINVAL, "Expected a private regular file")
+    fd = os.open(path, flags | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise OSError(errno.EINVAL, "Expected a private regular file")
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def configured_directory(variable: str, default: Path | Callable[[], Path], *children: str) -> Path:
+    """Keep managed folders under the selected user directory, even through links."""
+    value = os.environ.get(variable, "")
+    root = Path(value)
+    if not root.is_absolute() or ".." in root.parts or re.search(r"[\x00-\x1f\x7f]", value):
+        root = default() if callable(default) else default
+    return managed_directory(root, *children)
+
+
+def managed_directory(root: Path, *children: str) -> Path:
+    # Include the separator so a sibling with a shared prefix cannot match.
+    base = os.path.join(os.path.realpath(root), "")
+    target = os.path.join(os.path.realpath(os.path.join(base, *children)), "")
+    if not target.startswith(base):
+        raise OSError(errno.EINVAL, "Directory leaves the configured root")
+    return Path(target)
+
+
+def engine_config_dir(*children: str) -> Path:
+    if os.name == "nt":
+        return configured_directory("APPDATA", Path.home(), "nyaatriggers", *children)
+    return configured_directory("XDG_CONFIG_HOME", Path.home() / ".config", "nyaatriggers", *children)
 
 
 def source_root() -> Path:

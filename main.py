@@ -27,12 +27,6 @@ from nyaatriggers.diagnostics import record, record_exception
 from nyaatriggers.paths import bundle_root, data_root, default_voice_dir, resolve_voice_venv, voice_site_packages
 from nyaatriggers.voice_config import MAX_VOICE_CONFIG_BYTES, validate_voice_config, voice_config_ok
 
-_LOG_FILE = data_root() / "nyaatriggers.log"
-
-
-def _owner_only(path, flags):
-    return os.open(path, flags, 0o600)
-
 
 def _log_crash(exc_type, exc_value, exc_tb) -> None:
     record_exception("python_exception", exc_value, site="uncaught")
@@ -72,29 +66,35 @@ def _maybe_finish_windows_update() -> bool:
             i = argv.index(flag) if flag in argv else -1
             return argv[i + 1] if 0 <= i < len(argv) - 1 else None
 
-        dest, staging = _opt("--dest"), _opt("--staging")
-        exe_name = _opt("--exe-name") or Path(sys.executable).resolve().name
-        try:
-            pid = int(_opt("--pid") or 0)
-        except ValueError:
-            pid = 0
-        if dest and staging:
-            updater.finish_windows_update(Path(dest), Path(staging), pid, exe_name)
+        staging = updater.install_dir().resolve(strict=True)
+        exe_name = Path(sys.executable).resolve().name
+        pid = int(_opt("--pid") or 0)
+        staged_arg = _opt("--staging")
+        exe_arg = _opt("--exe-name")
+        if (pid <= 0 or not staged_arg
+                or (exe_arg is not None and exe_arg.casefold() != exe_name.casefold())):
+            return True
+        if Path(staged_arg) != staging:
+            return True
+        dest = updater.windows_helper_destination(_opt("--dest"), repair=False)
+        updater.finish_windows_update(dest, staging, pid, exe_name)
     except Exception:  # noqa: BLE001
-        # Keep errors outside the staging directory, which will be removed.
+        if dest is None:
+            return True
         try:
-            log = (Path(dest) / _LOG_FILE.name) if dest else _LOG_FILE
-            with open(log, "a", encoding="utf-8", opener=_owner_only) as f:
+            with drop_log.open_private_log(dest / "nyaatriggers.log") as f:
                 f.write(f"\nAPPLY-UPDATE FAILED  "
                         f"{datetime.now():%Y-%m-%d %H:%M:%S}\n")
                 f.write(traceback.format_exc())
-            os.chmod(log, 0o600)
         except OSError:
             pass
     return True
 
 
-if "--repair-update" in sys.argv:
+def _maybe_repair_windows_update() -> int | None:
+    """Run staged Windows repair before Qt imports. Return an exit status or None."""
+    if "--repair-update" not in sys.argv:
+        return None
     from nyaatriggers import updater
 
     def _positive_arg(flag: str) -> int | None:
@@ -107,11 +107,17 @@ if "--repair-update" in sys.argv:
     try:
         dest_arg = sys.argv[sys.argv.index("--dest") + 1]
         repaired = updater.repair_windows_update(
-            Path(dest_arg).resolve(), caller_pid=_positive_arg("--caller-pid"),
+            updater.windows_helper_destination(dest_arg, repair=True),
+            caller_pid=_positive_arg("--caller-pid"),
             caller_created=_positive_arg("--caller-created"))
-    except (ValueError, IndexError, OSError):
+    except Exception:  # noqa: BLE001
         repaired = False
-    sys.exit(0 if repaired else 1)
+    return 0 if repaired else 1
+
+
+_repair_status = _maybe_repair_windows_update()
+if _repair_status is not None:
+    sys.exit(_repair_status)
 
 
 # Run before Qt imports so a broken staged Qt build can still roll back.

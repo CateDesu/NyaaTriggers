@@ -1,4 +1,8 @@
 from functools import lru_cache
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from PyQt6.QtGui import QColor, QIcon, QPainter, QPixmap
 
 BASE     = "#0a0a0c"   # window background
 PANEL    = "#101013"   # Sidebar and list backgrounds

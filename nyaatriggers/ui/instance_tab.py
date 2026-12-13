@@ -3,7 +3,7 @@ import re
 import time
 from functools import lru_cache
 
-from PyQt6.QtCore import Qt, pyqtSlot
+from PyQt6.QtCore import pyqtSlot
 from PyQt6.QtGui import QBrush, QColor, QTextCharFormat, QTextCursor
 from PyQt6.QtWidgets import QMenu
 

@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import builtins
 from datetime import datetime, timezone
-import errno
 from functools import lru_cache
 import importlib.metadata
 import io
@@ -21,10 +20,10 @@ import uuid
 import zipfile
 import zlib
 
-from nyaatriggers.paths import bundle_root, data_root, source_root
+from nyaatriggers.paths import bundle_root, configured_directory, data_root, open_private_file, source_root
 from nyaatriggers.engine_build_info import engine_commit
 
-_LOG_FILE = Path(os.environ.get("NYAA_DIAGNOSTICS_DIR") or data_root()) / "diagnostics.log"
+_LOG_FILE = configured_directory("NYAA_DIAGNOSTICS_DIR", data_root()) / "diagnostics.log"
 _ENABLED = os.environ.get("NYAA_REPLAY_TEST") != "1" or bool(os.environ.get("NYAA_DIAGNOSTICS_DIR"))
 _MAX_BYTES = 8 << 20
 _MAX_RECORD_BYTES = 16384
@@ -251,7 +250,7 @@ def _java_members(class_name):
                 data = archive.read(member)
             offset = 8
 
-            def number(size):
+            def number(size, data=data):
                 nonlocal offset
                 result = int.from_bytes(data[offset:offset + size], "big")
                 offset += size
@@ -380,23 +379,6 @@ def _encode(entry):
     return (json.dumps(entry, ensure_ascii=True, separators=(",", ":"), allow_nan=False) + "\n").encode("utf-8")
 
 
-def _owner_only(path, flags):
-    try:
-        mode = os.lstat(path).st_mode
-    except FileNotFoundError:
-        mode = stat.S_IFREG
-    if not stat.S_ISREG(mode):
-        raise OSError(errno.EINVAL, "Diagnostic log is not a regular file")
-    fd = os.open(path, flags | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0), 0o600)
-    try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            raise OSError(errno.EINVAL, "Diagnostic log is not a regular file")
-    except BaseException:
-        os.close(fd)
-        raise
-    return fd
-
-
 def _private_permissions(stream, path):
     if stat.S_IMODE(os.fstat(stream.fileno()).st_mode) != 0o600:
         if hasattr(os, "fchmod"):
@@ -418,19 +400,23 @@ def record(event: str, **fields) -> None:
                 current = _LOG_FILE.lstat()
             except FileNotFoundError:
                 current = None
-            if current is not None and not stat.S_ISREG(current.st_mode):
+            if current is not None and (not stat.S_ISREG(current.st_mode) or current.st_nlink > 1):
                 return
             if current is not None and current.st_size + len(data) > _MAX_BYTES:
                 for generation in range(_GENERATIONS - 1, 0, -1):
                     previous = _LOG_FILE if generation == 1 else _LOG_FILE.with_name(f"{_LOG_FILE.name}.{generation - 1}")
-                    if previous.exists() and stat.S_ISREG(previous.lstat().st_mode):
+                    try:
+                        prev_info = previous.lstat()
+                    except OSError:
+                        continue
+                    if stat.S_ISREG(prev_info.st_mode) and prev_info.st_nlink <= 1:
                         previous.replace(_LOG_FILE.with_name(f"{_LOG_FILE.name}.{generation}"))
-            with open(_LOG_FILE, "ab", opener=_owner_only) as stream:
+            with open(_LOG_FILE, "ab", opener=open_private_file) as stream:
                 _private_permissions(stream, _LOG_FILE)
                 stream.write(data)
             for path in _log_paths():
                 if path.exists() and stat.S_ISREG(path.lstat().st_mode) and stat.S_IMODE(path.lstat().st_mode) != 0o600:
-                    with open(path, "rb", opener=_owner_only) as stream:
+                    with open(path, "rb", opener=open_private_file) as stream:
                         _private_permissions(stream, path)
     except (OSError, ValueError, TypeError, OverflowError, RecursionError):
         pass
@@ -538,7 +524,7 @@ def _log_snapshots():
     with _LOCK:
         for path in _log_paths():
             try:
-                with open(path, "rb", opener=_owner_only) as stream:
+                with open(path, "rb", opener=open_private_file) as stream:
                     snapshots.append(stream.read(_MAX_BYTES + _MAX_RECORD_BYTES))
             except OSError:
                 continue

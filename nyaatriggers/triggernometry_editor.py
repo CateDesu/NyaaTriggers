@@ -9,8 +9,9 @@ import threading
 import uuid
 import xml.etree.ElementTree as ET
 
-from nyaatriggers.convert_triggernometry import MAX_XML_BYTES
+from nyaatriggers.convert_triggernometry import MAX_XML_BYTES, parse_pack_xml
 from nyaatriggers.locale_util import _
+from nyaatriggers.paths import open_private_file
 
 
 _SCRIPT_GUID_RE = re.compile(r"(?i)(?<![0-9a-f])(?:[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}|[0-9a-f]{32})(?![0-9a-f])")
@@ -86,7 +87,7 @@ def parse_xml(raw, tag="TriggernometryExport", *, snapshot_format=None):
     if b"<!DOCTYPE" in scan or b"<!ENTITY" in scan:
         raise ValueError(_("DOCTYPE and ENTITY declarations are not supported"))
     try:
-        root = ET.fromstring(raw, parser=ET.XMLParser(target=ET.TreeBuilder(insert_comments=True)))
+        root = parse_pack_xml(raw, keep_comments=True)
     except (ET.ParseError, LookupError) as exc:
         raise ValueError(str(exc)) from exc
     if root.tag != tag:
@@ -341,7 +342,7 @@ def _history_import_ids(root, previous, generated, namespace, explicit_ids, keys
 
     previous_groups, unknown_scopes = {}, set()
     if same_pack:
-        for trigger, _, location in old_rows:
+        for trigger, _parent, location in old_rows:
             scope = location[0], trigger.get("Name", "")
             source = location[1]
             ident = normalized_id(trigger.get("Id"))
@@ -512,7 +513,7 @@ def _idless_replacements(root, previous, generated, namespace, explicit_ids):
             scoped_index = indices[trigger]
             preferred = matches.get(trigger)
 
-            def available(ident):
+            def available(ident, preferred=preferred):
                 return ident not in explicit_ids and (ident == preferred or ident not in blocked)
 
             legacy_alternate = scoped_key in old_alternates
@@ -588,7 +589,7 @@ def _preserve_snapshot_groups(root, previous, groups, namespace):
     prior = {(location[0], normalized_id(t.get("Id"))): t.get("generatedGroup")
              for t, _, location in _trigger_locations(previous) if t.get("generatedGroup") != ""}
     candidates = {}
-    for trigger, _, location in _trigger_locations(root):
+    for trigger, _parent, location in _trigger_locations(root):
         ident = normalized_id(trigger.get("Id"))
         key = location[0], ident
         if trigger.get("Id") in groups or key not in prior:
@@ -664,7 +665,8 @@ def _read_identity_history(directory):
     path = directory / _IDENTITY_FILE
     try:
         try:
-            raw = path.read_bytes()
+            with open(path, "rb", opener=open_private_file) as stream:
+                raw = stream.read()
         except FileNotFoundError:
             return {}, {}, {}
         data = json.loads(raw)
@@ -776,7 +778,7 @@ def prepared_packs(paths, *, on_error=None, imported=None):
 
 def pack_import_identities(packs, existing=None):
     packs = Path(packs)
-    excluded = existing[0].resolve() if existing is not None else None
+    excluded = existing[0].name if existing is not None else None
     paths = [path for path in packs.iterdir()
              if path.is_file() and path.suffix.lower() == ".xml"]
     errors = []
@@ -786,11 +788,11 @@ def pack_import_identities(packs, existing=None):
             raise exc
     _history, roots, _repairs = _read_identity_history(packs)
     occupied = {normalized_id(trigger.get("Id"))
-                for name, root in roots.items() if (packs / name).resolve() != excluded
+                for name, root in roots.items() if name != excluded
                 for _folder, trigger, _parent in trigger_entries(root)}
     previous = existing[1] if existing is not None else None
     for path, raw in prepared:
-        if path.resolve() == excluded:
+        if path.name == excluded:
             previous = raw
         else:
             occupied.update(normalized_id(trigger.get("Id"))

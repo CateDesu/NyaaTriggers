@@ -12,7 +12,6 @@ import subprocess
 import sys
 import tempfile
 import time
-import urllib.request
 from pathlib import Path
 from uuid import uuid4
 from nyaatriggers.http_fetch import ReadTimeout, copy_response, open_response

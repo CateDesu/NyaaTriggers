@@ -36,6 +36,19 @@ def portable(**changes):
 
 
 class TriggerConversionTests(unittest.TestCase):
+    def test_pack_parser_rejects_dtd_and_preserves_editor_comments(self):
+        from defusedxml.common import DTDForbidden
+        from nyaatriggers.convert_triggernometry import parse_pack_xml
+        from nyaatriggers.triggernometry_editor import parse_xml
+
+        for encoding in ("utf-8", "utf-16"):
+            data = "<!DOCTYPE TriggernometryExport><TriggernometryExport/>".encode(encoding)
+            with self.assertRaises(DTDForbidden):
+                parse_pack_xml(data)
+        pack = b"<TriggernometryExport><!--note--><ExportedFolder/></TriggernometryExport>"
+        self.assertIn(b"<!--note-->", xml_bytes(parse_xml(pack)))
+        self.assertEqual(len(parse_pack_xml(pack)), 1)
+
     def test_local_and_triggernometry_roundtrip_keeps_matching_and_wording(self):
         for kind in ("20", "21", "22", "21|22", "26", "30", "26|30"):
             with self.subTest(kind=kind):

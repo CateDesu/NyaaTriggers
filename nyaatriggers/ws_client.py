@@ -476,7 +476,7 @@ def _map_combatants(combs: list, party_types: dict = None) -> list:
     for c in combs:
         if not isinstance(c, dict):
             continue
-        def g(*keys, default=None):
+        def g(*keys, default=None, c=c):
             for k in keys:
                 if k in c and c[k] is not None:
                     return c[k]

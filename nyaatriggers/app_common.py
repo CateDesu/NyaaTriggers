@@ -8,14 +8,14 @@ import time
 from pathlib import Path
 
 from PyQt6.QtCore import Qt
-from PyQt6.QtWidgets import QMessageBox, QFileDialog
+from PyQt6.QtWidgets import QMessageBox, QFileDialog as QFileDialog
 from PyQt6.QtGui import QTextBlockUserData
 
 from nyaatriggers import updater
 from nyaatriggers.paths import bundle_root, data_root
-from nyaatriggers.drop_log import log_drop
+from nyaatriggers.drop_log import log_drop as log_drop
 from nyaatriggers.game_locale import resolve_zone_metadata as _resolve_zone_metadata
-from nyaatriggers.game_locale import zone_identity_changed, zone_names
+from nyaatriggers.game_locale import zone_identity_changed as zone_identity_changed, zone_names
 from nyaatriggers.locale_util import N_
 from nyaatriggers.umad_chains import canon_status_key as _canon_status
 

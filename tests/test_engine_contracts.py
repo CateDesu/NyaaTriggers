@@ -21,6 +21,65 @@ from nyaatriggers.ws_client import WSClient
 
 APP = QApplication.instance() or QApplication([])
 
+
+class EnginePathTests(unittest.TestCase):
+    def test_configured_directories_ignore_relative_or_ambiguous_roots(self):
+        from nyaatriggers.paths import configured_directory
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            default = base / "default"
+            for value in ("", "relative", str(base / ".." / "other"), str(base / "bad\nname")):
+                with patch.dict(os.environ, {"XDG_CONFIG_HOME": value}):
+                    self.assertEqual(configured_directory("XDG_CONFIG_HOME", default), default)
+            with patch.dict(os.environ, {"XDG_CONFIG_HOME": str(base)}):
+                self.assertEqual(configured_directory("XDG_CONFIG_HOME", default), base)
+
+    @unittest.skipUnless(os.name == "posix", "Requires unprivileged symlinks")
+    def test_managed_folders_cannot_follow_links_to_a_similarly_named_sibling(self):
+        from nyaatriggers.paths import configured_directory
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory) / "config"
+            sibling = base.with_name("config-backup")
+            base.mkdir()
+            sibling.mkdir()
+            (base / "nyaatriggers").symlink_to(sibling)
+            with patch.dict(os.environ, {"XDG_CONFIG_HOME": str(base)}):
+                with self.assertRaises(OSError):
+                    configured_directory("XDG_CONFIG_HOME", base, "nyaatriggers", "logs")
+                from nyaatriggers.triggernometry_bridge import packs_dir
+                with patch.dict(os.environ, {"NYAA_TRIGGERNOMETRY_PACKS": str(base / "custom")}):
+                    self.assertEqual(packs_dir(), (base / "custom").resolve())
+            self.assertEqual(list(sibling.iterdir()), [])
+
+    @unittest.skipUnless(os.name == "posix", "Requires unprivileged symlinks")
+    def test_linked_logs_locks_and_pack_history_leave_targets_alone(self):
+        from nyaatriggers.drop_log import open_private_log, should_rotate
+        from nyaatriggers.instance_lock import InstanceLock
+        from nyaatriggers.triggernometry_editor import _IDENTITY_FILE, _read_identity_history
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            target = base / "original"
+            target.write_bytes(b'{"version":1,"packs":{}}')
+            target.chmod(0o644)
+            lock = InstanceLock(base, cache=base)
+            lock.path.parent.mkdir(parents=True)
+            lock.path.symlink_to(target)
+            with self.assertRaises(OSError):
+                lock.acquire()
+            (base / _IDENTITY_FILE).symlink_to(target)
+            with self.assertRaises(ValueError):
+                _read_identity_history(base)
+            for link in ("symlink_to", "hardlink_to"):
+                log = base / link
+                getattr(log, link)(target)
+                with patch("nyaatriggers.drop_log._MAX_BYTES", 1):
+                    self.assertFalse(should_rotate(log))
+                with self.assertRaises(OSError), open_private_log(log) as stream:
+                    stream.write("changed")
+            self.assertEqual(target.read_bytes(), b'{"version":1,"packs":{}}')
+            self.assertEqual(target.stat().st_mode & 0o777, 0o644)
+
+
 class EngineControlsContracts(unittest.TestCase):
     def test_cactbot_checklist_updates_without_reader_and_keeps_signal_state(self):
         host = EnginesMixin()

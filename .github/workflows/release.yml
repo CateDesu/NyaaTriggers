@@ -173,7 +173,7 @@ jobs:
         run: |
           sudo apt-get update && sudo apt-get install -y xvfb libegl1 libxkbcommon0 libgl1 mono-devel
           python -m pip install --upgrade pip==26.2.2
-          python -m pip install PyQt6==6.12.1 PyQt6-Qt6==6.12.1 websockets==17.4 regex==2026.7.19 packaging==26.3
+          python -m pip install PyQt6==6.12.1 PyQt6-Qt6==6.12.1 websockets==17.4 regex==2026.7.19 packaging==26.3 defusedxml==0.7.1
           python3 - <<'PY'
           import importlib.util
           from pathlib import Path

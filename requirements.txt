@@ -15,3 +15,4 @@ PyQt6-WebEngine-Qt6==6.140.0
 regex==2026.7.19
 
 packaging==26.3
+defusedxml==0.7.1

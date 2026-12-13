@@ -11,6 +11,8 @@ import xml.etree.ElementTree as ET
 from collections.abc import Iterable, Iterator
 from pathlib import Path
 
+from defusedxml.ElementTree import DefusedXMLParser
+
 from nyaatriggers.paths import bundle_root
 
 
@@ -753,6 +755,12 @@ def load_zone_map(existing: list[dict]) -> dict[str, str]:
 MAX_XML_BYTES = 16 * 1024 * 1024
 
 
+def parse_pack_xml(content: bytes, *, keep_comments: bool = False) -> ET.Element:
+    parser = DefusedXMLParser(target=ET.TreeBuilder(insert_comments=keep_comments), forbid_dtd=True)
+    parser.feed(content)
+    return parser.close()
+
+
 def convert_xml(xml_path: Path, zone_map: dict[str, str], *,
                 content: bytes | None = None, strict: bool = False) -> list[dict]:
     try:
@@ -765,7 +773,7 @@ def convert_xml(xml_path: Path, zone_map: dict[str, str], *,
         head = content.replace(b'\x00', b'')
         if b'<!DOCTYPE' in head or b'<!ENTITY' in head:
             raise ValueError("DOCTYPE and ENTITY declarations are not supported")
-        root = ET.fromstring(content)
+        root = parse_pack_xml(content)
         if strict and (root.tag != 'TriggernometryExport' or root.find('ExportedFolder') is None):
             raise ValueError("The file is not a Triggernometry folder export")
     except (OSError, ET.ParseError, LookupError, ValueError) as e:

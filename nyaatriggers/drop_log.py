@@ -11,7 +11,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from nyaatriggers.paths import data_root
+from nyaatriggers.paths import data_root, open_private_file
 from nyaatriggers.diagnostics import record_drop
 
 _LOG_FILE = data_root() / "nyaatriggers.log"
@@ -21,6 +21,14 @@ _last: dict[str, float] = {}
 
 _MAX_BYTES = 1 << 20
 _native_crash_file = None
+
+
+def should_rotate(path: Path) -> bool:
+    try:
+        info = path.lstat()
+    except OSError:
+        return False
+    return stat.S_ISREG(info.st_mode) and info.st_nlink <= 1 and info.st_size > _MAX_BYTES
 
 
 def rotate_one_generation(path: Path) -> None:
@@ -33,23 +41,14 @@ def rotate_one_generation(path: Path) -> None:
         pass
 
 
-def _owner_only(path, flags):
-    return os.open(path, flags, 0o600)
-
-
 def _tighten_log_permissions(path: Path) -> None:
     if not hasattr(os, "fchmod"):
         return
-    open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     for existing in (path, path.with_name(path.name + ".1")):
         fd = None
         try:
-            st = os.lstat(existing)
-            if not stat.S_ISREG(st.st_mode):
-                continue
-            fd = os.open(existing, open_flags)
-            if stat.S_ISREG(os.fstat(fd).st_mode):
-                os.fchmod(fd, 0o600)
+            fd = open_private_file(existing, os.O_RDONLY)
+            os.fchmod(fd, 0o600)
         except OSError:
             pass
         finally:
@@ -62,7 +61,7 @@ def _tighten_log_permissions(path: Path) -> None:
 
 def open_private_log(path: Path):
     """Open a private log and tighten any existing retained generation."""
-    log = open(path, "a", encoding="utf-8", errors="replace", opener=_owner_only)
+    log = open(path, "a", encoding="utf-8", errors="replace", opener=open_private_file)
     _tighten_log_permissions(path)
     return log
 
@@ -76,7 +75,7 @@ def enable_native_crash_log() -> bool:
     log = None
     try:
         # Rotate only before registering the file descriptor with faulthandler.
-        if path.exists() and path.stat().st_size > _MAX_BYTES:
+        if should_rotate(path):
             rotate_one_generation(path)
         log = open_private_log(path)
         log.write(f"\nSTART {datetime.now():%Y-%m-%d %H:%M:%S}\n"
@@ -113,11 +112,11 @@ def log_drop(site: str, detail: str, throttle_s: float = 1.0) -> None:
         record_drop(site, detail)
         try:
             rotated = False
-            if _LOG_FILE.exists() and _LOG_FILE.stat().st_size > _MAX_BYTES:
+            if should_rotate(_LOG_FILE):
                 rotate_one_generation(_LOG_FILE)
                 rotated = True
             with open(_LOG_FILE, "a", encoding="utf-8", errors="replace",
-                      opener=_owner_only) as f:
+                      opener=open_private_file) as f:
                 f.write(f"DROP {datetime.now():%Y-%m-%d %H:%M:%S} [{site}] {detail}\n")
             if not _perms_tightened or rotated:
                 _tighten_log_permissions(_LOG_FILE)
@@ -133,11 +132,11 @@ def log_crash(text: str) -> None:
     with _lock:
         try:
             rotated = False
-            if _LOG_FILE.exists() and _LOG_FILE.stat().st_size > _MAX_BYTES:
+            if should_rotate(_LOG_FILE):
                 rotate_one_generation(_LOG_FILE)
                 rotated = True
             with open(_LOG_FILE, "a", encoding="utf-8", errors="replace",
-                      opener=_owner_only) as f:
+                      opener=open_private_file) as f:
                 f.write(text)
             if not _perms_tightened or rotated:
                 _tighten_log_permissions(_LOG_FILE)

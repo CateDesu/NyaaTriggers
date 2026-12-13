@@ -122,6 +122,7 @@ class ConnectionTests(unittest.TestCase):
         self.addCleanup(self.stack.close)
         root = Path(self.stack.enter_context(tempfile.TemporaryDirectory()))
         packs, runtime = root / "packs", root / "runtime"
+        self.packs = packs
         packs.mkdir()
         runtime.mkdir()
         document = PackDocument(packs / "delayed.xml")
@@ -248,7 +249,7 @@ class ConnectionTests(unittest.TestCase):
         self.wait(lambda: self.host._in_game_combat)
         self.probe("before", combat=1)
         generation = self.host._triggernometry.generation()
-        managed = bridge.packs_dir() / "delayed.xml"
+        managed = self.packs / "delayed.xml"
         original = managed.read_bytes()
         source = managed.parent.parent / "updated.xml"
         updated = original.replace(b"armed ${label}", b"fresh ${label}")

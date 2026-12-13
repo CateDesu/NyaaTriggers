@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import ntpath
 import os
 import re
 import shutil
@@ -22,10 +23,11 @@ import zipfile
 from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from functools import partial
 from importlib import metadata
 from pathlib import Path, PureWindowsPath
 
-from nyaatriggers.paths import source_root
+from nyaatriggers.paths import managed_directory, open_private_file, source_root
 from nyaatriggers.http_fetch import (
     ReadTimeout, ResponseTooLarge, _unblock_reader, copy_response, fetch_bytes, open_response,
 )
@@ -760,7 +762,7 @@ def _archive_app_root(extracted_to: Path) -> Path:
 @contextmanager
 def _update_lock(dest_dir: Path):
     """Keep swaps and cleanup from changing the same install at once."""
-    with (dest_dir / _UPDATE_LOCK).open("a+b") as lock:
+    with open(dest_dir / _UPDATE_LOCK, "a+b", opener=open_private_file) as lock:
         if not lock.tell():
             lock.write(b"0")
             lock.flush()
@@ -1087,8 +1089,8 @@ def _remove_cancelled_windows_staging(handoff: _WindowsHandoff) -> None:
             if ((staging / _REPAIR_OWNER).exists()
                     or any((dest_dir / name).exists() for name in repair_files)):
                 return
-            owner = staging / _STAGING_OWNER
-            if not staging.is_symlink() and owner.read_text(encoding="utf-8") == str(dest_dir):
+            owner_text, _mtime = _read_staging_owner(staging / _STAGING_OWNER)
+            if not staging.is_symlink() and owner_text == str(dest_dir):
                 shutil.rmtree(staging)
     except FileNotFoundError:
         pass
@@ -1423,7 +1425,7 @@ def _release_windows_staging(dest_dir: Path, staging_root: Path) -> None:
     staging = _update_staging_dir(dest_dir, staging_root)
     if staging is not None and (staging / _REPAIR_OWNER).exists():
         try:
-            _retry_locked(lambda: (staging / _REPAIR_OWNER).rename(staging / _STAGING_OWNER))
+            _retry_locked(lambda: os.replace(staging / _REPAIR_OWNER, staging / _STAGING_OWNER))
         except OSError:
             pass  # Current builds can sweep either owner file.
 
@@ -1531,23 +1533,23 @@ def _restore_windows_pair(dest_dir: Path, data: dict | None = None) -> bool:
             if target == "_internal":
                 _copy_windows_runtime(bak, copy)
             else:
-                _retry_locked(lambda: shutil.copy2(bak, copy))
+                _retry_locked(partial(shutil.copy2, bak, copy))
 
         for dst, copy, displaced in prepared:
             if dst.exists():
-                _retry_locked(lambda: os.replace(dst, displaced))
+                _retry_locked(partial(os.replace, dst, displaced))
             else:
                 displaced = None
             moved.append((dst, copy, displaced))
-            _retry_locked(lambda: os.replace(copy, dst))
+            _retry_locked(partial(os.replace, copy, dst))
     except OSError as exc:
         _log_update(dest_dir, f"rollback failed to restore the install: {exc}; see RECOVER.txt")
         for dst, copy, displaced in reversed(moved):
             try:
                 if dst.exists():
-                    _retry_locked(lambda: os.replace(dst, copy))
+                    _retry_locked(partial(os.replace, dst, copy))
                 if displaced is not None:
-                    _retry_locked(lambda: os.replace(displaced, dst))
+                    _retry_locked(partial(os.replace, displaced, dst))
             except OSError as restore_exc:
                 _log_update(dest_dir, f"could not reinstate {dst.name}: {restore_exc}; see RECOVER.txt")
         return False
@@ -1655,7 +1657,8 @@ def _rollback_windows_update(dest_dir: Path, internal_new: Path, exe_new: Path) 
 def _log_update(dest_dir: Path, msg: str) -> None:
     try:
         stamp = time.strftime("%Y-%m-%d %H:%M:%S")
-        with (Path(dest_dir) / _UPDATE_LOG_NAME).open("a", encoding="utf-8") as f:
+        with open(Path(dest_dir) / _UPDATE_LOG_NAME, "a", encoding="utf-8",
+                  opener=open_private_file) as f:
             f.write(f"{stamp}  {msg}\n")
     except Exception:  # noqa: BLE001
         pass
@@ -1716,17 +1719,64 @@ def _mark_rejected(dest_dir: Path, staging_root: Path) -> str:
 
 def _update_staging_dir(dest_dir: Path, staging_root: Path) -> Path | None:
     """Find the staging sibling around the extracted program root."""
+    if dest_dir == dest_dir.parent:
+        return None
     for p in (staging_root, *staging_root.parents):
         if p.parent == dest_dir.parent:
             return p if p.name.startswith(_STAGING_PREFIX) else None
     return None
 
 
+def _read_staging_owner(owner: Path) -> tuple[str, float]:
+    with open(owner, "rb", opener=open_private_file) as stream:
+        raw = stream.read(16385)
+        mtime = os.fstat(stream.fileno()).st_mtime
+    if len(raw) > 16384:
+        raise ValueError("Windows update owner file is too large")
+    return raw.decode("utf-8"), mtime
+
+
 def _valid_windows_exe_name(name: str) -> bool:
-    return (bool(name) and name not in (".", "..", "_internal")
-            and "\x00" not in name and "\n" not in name and "\r" not in name
+    return (isinstance(name, str) and len(name) > 4 and bool(name[:-4].strip())
+            and name.lower().endswith(".exe")
+            and not re.search(r'[<>:"|?*\x00-\x1f\x7f]', name)
             and PureWindowsPath(name).name == name
-            and not PureWindowsPath(name).drive)
+            and not (ntpath.isreserved(name) if hasattr(ntpath, "isreserved")
+                     else PureWindowsPath(name).is_reserved()))
+
+
+def windows_helper_destination(requested: str, *, repair: bool) -> Path:
+    """Only the staged executable can update the sibling named by its owner file."""
+    if install_kind() != "frozen-windows" or not isinstance(requested, str) or not requested:
+        raise ValueError("Invalid Windows update helper")
+    if re.search(r"[\x00-\x1f\x7f]", requested):
+        raise ValueError("Invalid Windows update destination")
+    try:
+        root = install_dir().resolve(strict=True)
+    except OSError as exc:
+        raise ValueError("Missing Windows update staging folder") from exc
+    staging = root if root.name.startswith(_STAGING_PREFIX) else root.parent
+    if not staging.name.startswith(_STAGING_PREFIX):
+        raise ValueError("Missing Windows update staging folder")
+    owner = staging / (_REPAIR_OWNER if repair else _STAGING_OWNER)
+    try:
+        recorded, _mtime = _read_staging_owner(owner)
+    except (OSError, ValueError) as exc:
+        raise ValueError("Missing Windows update owner") from exc
+    if not recorded or re.search(r"[\x00-\x1f\x7f]", recorded):
+        raise ValueError("Invalid Windows update destination")
+    # The launcher writes and passes a resolved sibling path. Never open argv paths.
+    name = os.path.basename(recorded)
+    if not name or name in (".", "..") or ":" in name:
+        raise ValueError("Invalid Windows update destination")
+    try:
+        dest = managed_directory(staging.parent, name)
+        if (dest == staging or dest != Path(recorded) or dest != Path(requested)
+                or dest.parent != staging.parent or dest.name != name or not dest.is_dir()):
+            raise ValueError("Invalid Windows update destination")
+    except OSError as exc:
+        raise ValueError("Invalid Windows update destination") from exc
+    return dest
 
 
 def finish_windows_update(dest_dir: Path, staging_root: Path, old_pid: int,
@@ -1805,7 +1855,7 @@ def _finish_windows_update(dest_dir: Path, staging_root: Path, old_pid: int,
             # Older builds sweep aged staging even while RECOVER.txt exists.
             owner = staging / _STAGING_OWNER
             if owner.exists():
-                _retry_locked(lambda: owner.rename(staging / _REPAIR_OWNER))
+                _retry_locked(lambda: os.replace(owner, staging / _REPAIR_OWNER))
             _write_windows_recovery(dest_dir, staging_root, exe_dst, exe_bak, internal_bak)
             published = True
             _retry_locked(lambda: os.replace(internal_dst, internal_bak))
@@ -1916,11 +1966,15 @@ def _cleanup_old_backups(dest_dir: Path) -> None:
         for entry in dest_dir.parent.glob(f"{_STAGING_PREFIX}*"):
             if entry.is_dir() and not entry.is_symlink() and _looks_like_update_staging(entry):
                 try:
-                    owner = entry / _STAGING_OWNER
-                    if not owner.exists():
-                        owner = entry / _REPAIR_OWNER
-                    if (owner.read_text(encoding="utf-8") == str(dest_dir)
-                            and owner.stat().st_mtime < time.time() - 86400):
+                    for candidate in (entry / _STAGING_OWNER, entry / _REPAIR_OWNER):
+                        try:
+                            owner_text, mtime = _read_staging_owner(candidate)
+                            break
+                        except FileNotFoundError:
+                            continue
+                    else:
+                        continue
+                    if owner_text == str(dest_dir) and mtime < time.time() - 86400:
                         _force_remove(entry)
                 except (OSError, ValueError):
                     pass
