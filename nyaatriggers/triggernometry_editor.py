@@ -800,10 +800,6 @@ def pack_import_identities(packs, existing=None):
     return occupied, previous
 
 
-def occupied_import_ids(packs, existing=None):
-    return pack_import_identities(packs, existing)[0]
-
-
 def new_trigger(name=""):
     trigger = ET.Element("Trigger", Id=str(uuid.uuid4()), Name=name or _("New trigger"),
                          Enabled="true", Source="FFXIVNetwork", Sequential="True", RegularExpression="")

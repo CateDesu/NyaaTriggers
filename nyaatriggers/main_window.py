@@ -345,7 +345,6 @@ class MainWindow(ProfilesMixin, SessionTrackingMixin, DeathRecapTabMixin, Ambien
         self._telesto_status: str = "unknown"   # Telesto reachability, good, bad or unknown
         self._telesto_client = None
         self._cactbot_disabled: set[str] = set()
-        self._cactbot_triggers_meta: list[dict] = []       # {id, name} rows from enumeration, if any
 
         # The Cactbot switch alone gates its timelines.
         self._local_enabled: bool = False

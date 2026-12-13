@@ -118,7 +118,7 @@ _holder tracks started queues, with None marking a finished queue."""
 
     def __init__(self, role_of, markers: "dict[str, str] | None" = None,
                  *, include_accretion: bool = True):
-        self._role_of = role_of           # actor_id -> 'dps' | 'support' | None
+        self._role_of = role_of           # actor_id to dps, support or None
         self._output_queues = (DPS, SUPPORT, ACC) if include_accretion else (DPS, SUPPORT)
         self._markers = dict(DEFAULT_MARKERS)
         if markers:
@@ -132,8 +132,8 @@ _holder tracks started queues, with None marking a finished queue."""
                 self._markers[queue] = tok
 
     def reset(self) -> None:
-        self._players: "dict[str, dict]" = {}    # actor -> {order, accretion, crust}
-        self._holder: "dict[str, str | None]" = {}   # started queue -> current holder
+        self._players: "dict[str, dict]" = {}    # actor to order, accretion and crust state
+        self._holder: "dict[str, str | None]" = {}   # started queue to current holder
         self._last_event = 0.0
 
     def on_gain(self, effect_hex: str, actor_id: str, now: float) -> "list[tuple]":

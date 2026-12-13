@@ -12,9 +12,7 @@ import time
 
 try:
     from PyQt6.QtCore import QObject, pyqtSignal
-    _HAVE_QT = True
 except Exception:  # pragma: no cover
-    _HAVE_QT = False
 
     class QObject:  # Allow tests to import without Qt.
         def __init__(self, *a, **k):
@@ -41,7 +39,7 @@ except Exception:  # pragma: no cover
 try:
     from websockets.sync.client import connect as _ws_connect
     _HAVE_WS = True
-except Exception:  # pragma: no cover - websockets is a declared dependency,
+except Exception:  # pragma: no cover
     _HAVE_WS = False
 
 from nyaatriggers.drop_log import log_drop

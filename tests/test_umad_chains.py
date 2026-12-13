@@ -30,7 +30,7 @@ D1, D2, D3, D4 = "10000001", "10000002", "10000003", "10000004"
 T1, T2, H1, H2 = "10000011", "10000012", "10000021", "10000022"
 LINE1, LINE2, LINE3 = "BBC", "BBD", "BBE"
 
-# (actor, order-status) per queue: DPS D1<D2<D3, supports T1<T2<H1, acc D4<H2.
+# Actor and order status per queue: DPS D1<D2<D3, supports T1<T2<H1, acc D4<H2.
 ORDERS = [(D1, LINE1), (D2, LINE2), (D3, LINE3),
           (T1, LINE1), (T2, LINE2), (H1, LINE3),
           (D4, LINE1), (H2, LINE2)]

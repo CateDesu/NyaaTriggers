@@ -8,14 +8,14 @@ The host advertises `custom=1` in its ready message and acknowledges each defini
 
 Python integration lives in `../nyaatriggers/triggevent_bridge.py`.
 
-Nyaa's **Enable automarkers** switch and **Telesto URL** also configure native
-engine output after each engine start. Native encounter switches and priorities
-remain in the existing Triggevent settings. Callout mode does not disable markers.
-The host supports Telesto and selects no marker service when disabled. Standalone
-Triggevent's PostNamazu and keyboard providers are not transports in Nyaa.
-Local UMAD gaze pairing or an assigned P4 debuff rule scoped to UMAD or any fight
-suppresses native UMAD P4 marks, preserving the local signs and cleanup owner.
-P1 and P3 rules leave native P4 marking available.
+Nyaa's **Enable automarkers** switch, **Telesto URL**, and **Triggevent encounter automarkers**
+controls in the Automarkers tab configure native engine output on start and restart.
+Native encounter choices are saved in NyaaTriggers settings and applied once the engine
+is ready. Callout mode does not disable markers. The host supports Telesto and selects
+no marker service when disabled. Standalone Triggevent's PostNamazu and keyboard providers
+are not transports in Nyaa. Local UMAD gaze, Bomb, or Lightning controls suppress native
+UMAD P4 marks, preserving the local signs and cleanup owner. P3 black-hole chains and
+Accretion leave native P4 marking available.
 
 Support records distinguish marker requests, rejected requests, transport failures
 and endpoint acceptance. Telesto accepts a submitted game command with an HTTP
@@ -38,7 +38,7 @@ program's existing WebSocket feed and returns resolved callouts as JSON.
 ## Wire protocol
 
 stdin accepts raw IINACT WebSocket JSON and local control messages, one per line.
-Keep `ws_client.py`'s `_SUBSCRIBE` list aligned with the events the engine needs.
+Keep `../nyaatriggers/ws_client.py`'s `_SUBSCRIBE` list aligned with the events the engine needs.
 stdout emits JSON callouts and status. Message fields and commands are defined in
 `src/main/java/gg/xp/nyaa/TriggeventCore.java` and the Python bridge.
 

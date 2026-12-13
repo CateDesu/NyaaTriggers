@@ -39,7 +39,7 @@ bash build-all.sh
 ```
 
 Output goes to `bin/` and targets .NET Framework 4.6.2.
-The engine patch pins System.Text.Json 8.0.6. Packaging includes its NuGet package manifest for dependency alerts and the scheduled security check.
+The engine patch pins System.Text.Json 8.0.6. Packaging includes its NuGet package manifest for dependency alerts.
 
 The pack editor uses `bin/triggernometry-validate.exe` to check XML types and .NET regular expressions without starting the engine or running actions. Packaging builds it automatically. To rebuild only this helper, run `bash triggernometry-core/build-validator.sh` from the program root. This leaves the running engine's executable and DLLs alone.
 
@@ -55,7 +55,7 @@ For an existing engine checkout, run `build-engine.sh` then `build-host.sh`, whi
 Standalone debug test:
 
 ```bash
-xvfb-run -a mono bin/triggernometry-core.exe /tmp/cfg test/spike-me-pack.xml "00|t|0839|S|SPIKEME go|x"
+xvfb-run -a mono bin/triggernometry-core.exe /tmp/cfg test/packs/spike-me-pack.xml "00|t|0839|S|SPIKEME go|x"
 ```
 
 Server mode:

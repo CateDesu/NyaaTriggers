@@ -1,6 +1,5 @@
 from copy import deepcopy
 from dataclasses import dataclass, replace
-import json
 from pathlib import Path
 import uuid
 
@@ -26,10 +25,6 @@ def _read_optional(path):
         return path.read_bytes()
     except FileNotFoundError:
         return None
-
-
-def _json_bytes(data):
-    return json.dumps(data, indent=2, ensure_ascii=False).encode("utf-8")
 
 
 @dataclass
@@ -271,7 +266,7 @@ class TriggerConversionMixin:
                 triggers.append(destination)
                 local_ids.add(destination.id)
             local_payload = self._local_trigger_payload(triggers, local_ids, deleted_ids)
-            after = _json_bytes(local_payload)
+            after = ac._json_bytes(local_payload, indent=2)
             changes["local"] = _Change(ac.TRIGGERS_LOCAL_FILE, local_before, after,
                                         lambda payload=after: ac._atomic_write_bytes(ac.TRIGGERS_LOCAL_FILE, payload))
         if custom_rows is not None:
@@ -284,7 +279,7 @@ class TriggerConversionMixin:
             if target == "triggevent":
                 custom_rows.append(destination)
             custom.validate_document({"version": 1, "triggers": custom_rows})
-            after = _json_bytes({"version": 1, "triggers": custom_rows})
+            after = ac._json_bytes({"version": 1, "triggers": custom_rows}, indent=2)
             changes["triggevent"] = _Change(custom.CUSTOM_FILE, custom_before, after,
                                              lambda: custom.save_triggers(custom_rows))
         if source == "triggernometry":

@@ -13,7 +13,7 @@ command -v xbuild >/dev/null || { echo "ERROR: xbuild not found" >&2; exit 1; }
 
 mkdir -p "$SHIMS/src"
 if [ ! -f "$SHIMS/System.Speech.dll" ] || [ ! -f "$SHIMS/Interop.WMPLib.dll" ]; then
-  echo "ERROR: stub sources/dlls missing in $SHIMS (see SPIKE-LOG.md Phase 0)." >&2
+  echo "ERROR: stub sources/dlls missing in $SHIMS (run build-all.sh or compile shims/src/*.cs)." >&2
   echo "       Expected $SHIMS/System.Speech.dll and $SHIMS/Interop.WMPLib.dll" >&2
   exit 1
 fi

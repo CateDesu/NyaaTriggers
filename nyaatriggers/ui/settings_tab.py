@@ -303,7 +303,6 @@ class SettingsTabMixin:
                 changed = True
         port_edit = getattr(self, "_plugin_port_edit", None)
         if port_edit is not None:
-            from nyaatriggers.plugin_link import DEFAULT_PORT, parse_port
             raw = (port_edit.text() or "").strip()
             port = parse_port(raw) if raw else DEFAULT_PORT
             saved = parse_port(settings.get("plugin_port"))
@@ -394,7 +393,6 @@ class SettingsTabMixin:
         keys.clear()
         settings = getattr(self, "_settings", {})
         if "plugin_port" in pending and getattr(self, "_plugin_link", None) is not None:
-            from nyaatriggers.plugin_link import DEFAULT_PORT, parse_port
             port = parse_port(settings.get("plugin_port"))
             self._plugin_link.set_port(port if port is not None else DEFAULT_PORT)
         if "telesto_uri" in pending:

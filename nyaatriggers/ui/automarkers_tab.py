@@ -6,7 +6,7 @@ from dataclasses import dataclass
 
 from PyQt6.QtCore import QTimer
 from PyQt6.QtWidgets import (
-    QCheckBox, QComboBox, QGridLayout, QListWidgetItem, QHBoxLayout,
+    QCheckBox, QComboBox, QGridLayout, QHBoxLayout,
     QPushButton, QLineEdit, QLabel, QTabWidget, QVBoxLayout, QWidget,
 )
 
@@ -17,7 +17,7 @@ from nyaatriggers.telesto_client import (
 )
 from nyaatriggers.umad_chains import (
     BlackHoleChains, AccretionQueue, RELEVANT_IDS as _UMAD_CHAIN_IDS, role_for_job, StatusPairs,
-    parse_compound as _parse_compound, canon_status_key as _canon_status,
+    parse_compound as _parse_compound,
     CursedShriekPairs, GAZE_VFX_STATUS, GrandCrossPairs, GrandCrossSpreads, ACCELERATION_BOMB,
     DEFAULT_SPREAD_MARKERS,
     status_expires_at,
@@ -25,7 +25,7 @@ from nyaatriggers.umad_chains import (
 
 from nyaatriggers import app_common as ac
 from nyaatriggers.app_common import (
-    DEFAULT_TELESTO_URI, _UMAD_AUTOMARK_PRESET, _UMAD_FIGHT_TAG, _UMAD_FIGHT_TAG_CF, _UMAD_STATUS_LABELS,
+    DEFAULT_TELESTO_URI, _UMAD_AUTOMARK_PRESET, _UMAD_FIGHT_TAG_CF,
     _stale_gen,
 )
 from nyaatriggers.ui.native_automarkers import NativeAutomarkersPanel
@@ -61,7 +61,7 @@ class AutomarkersTabMixin:
         self._telesto_party_timer.timeout.connect(self._refresh_telesto_party)
         self._telesto_party_timer.start()
         self._automark_rules = []
-        self._automark_cooldowns: dict = {}   # (status, target, marker) to monotonic time
+        self._automark_cooldowns: dict = {}   # status, target and marker key to monotonic time
         self._automark_pending: list = []
         self._automark_clear_on_loss = bool(self._settings.get("automark_clear_on_loss", True))
         self._automark_active: dict = {}
@@ -291,13 +291,6 @@ class AutomarkersTabMixin:
         self._save_settings()
         self._telesto_client.ping()
 
-    def _on_automark_col_toggled(self, checked: bool) -> None:
-        self._automark_clear_on_loss = bool(checked)
-        self._settings["automark_clear_on_loss"] = self._automark_clear_on_loss
-        self._save_settings()
-        if not checked:
-            self._automark_active.clear()
-
     def _on_umad_chain_toggled(self, checked: bool) -> None:
         self._settings["umad_chain_enabled"] = bool(checked)
         self._umad_chain_enabled = bool(checked)
@@ -406,55 +399,6 @@ class AutomarkersTabMixin:
         self._automark_cleanup.clear()
         self._automark_cooldowns.clear()
         client.clear_all(force=True)
-
-    @staticmethod
-    def _sync_umad_preset_rules(rules: "list[dict]") -> "tuple[list[dict], int, int]":
-        """Retain assigned signs and other fights. Return added and removed counts."""
-        preset_keys = {_canon_status(h) for h, _label in _UMAD_AUTOMARK_PRESET}
-        synced: "list[dict]" = []
-        seen_umad: "set[str]" = set()
-        removed = 0
-        for r in rules:
-            if (r.get("fight") or "").strip().casefold() != _UMAD_FIGHT_TAG_CF:
-                synced.append(r)
-                continue
-            # Equivalent compound spellings must retain their assigned marker.
-            key = _canon_status((r.get("status") or "").strip())
-            if key in preset_keys and key not in seen_umad:
-                seen_umad.add(key)
-                synced.append(r)
-            else:
-                removed += 1
-        added = 0
-        for status_hex, _label in _UMAD_AUTOMARK_PRESET:
-            if _canon_status(status_hex) in seen_umad:
-                continue
-            synced.append({
-                "fight": _UMAD_FIGHT_TAG,
-                "status": status_hex,
-                "marker": "",
-                "scope": "party",
-                "enabled": True,
-            })
-            added += 1
-        return synced, added, removed
-
-    def _on_automark_load_umad_preset(self) -> None:
-        synced, added, removed = self._sync_umad_preset_rules(self._automark_rules)
-        if added or removed:
-            self._automark_rules = synced
-            self._cancel_changed_rule_marks()
-            self._settings["automark_rules"] = self._automark_rules
-            self._save_settings()
-            self._refresh_automark_rules_list()
-            msg = _("UMAD preset synced: {added} added, {removed} outdated removed.").format(
-                added=added, removed=removed)
-        else:
-            msg = _("Your UMAD rules already match the preset.")
-        try:
-            ac.QMessageBox.information(self, _("UMAD preset"), msg)
-        except Exception:  # noqa: BLE001
-            pass
 
     @staticmethod
     def _norm_hex(s: str) -> str:
@@ -1188,88 +1132,6 @@ class AutomarkersTabMixin:
         if (chains is not None and timer is not None and chains.has_open_queues()
                 and not timer.isActive()):
             timer.start()
-
-    def _refresh_automark_rules_list(self) -> None:
-        lst = getattr(self, "_automark_rules_list", None)
-        if lst is None:
-            return
-        labels = {tok: lab for lab, tok in TELESTO_MARKERS}
-        selected = lst.currentRow()
-        self._automark_rule_combos = []
-        self._automark_assign_combo = None
-        lst.clear()
-        for row, rule in enumerate(self._automark_rules):
-            fight_raw = (rule.get("fight") or "").strip()
-            fight = fight_raw or _("Any fight")
-            status = rule.get("status") or "?"
-            # Debuff IDs can mean different things outside UMAD.
-            if fight_raw.casefold() == _UMAD_FIGHT_TAG_CF:
-                label = _UMAD_STATUS_LABELS.get(_canon_status(status), "")
-                if label:
-                    status = f"{label.split(' - ')[0]} ({status})"
-            tok = (rule.get("marker") or "").strip()
-            marker = _(labels.get(tok, tok)) if tok else _("(unassigned)")
-            self_only = (rule.get("scope") or "self").strip().casefold() in ("self", "me")
-            who = _("me") if self_only else _("whoever gets it")
-            off = "" if rule.get("enabled", True) else _("   (disabled)")
-            description = _("{fight}   ·   {status}   →   {marker} on {who}{off}").format(
-                fight=fight, status=status, marker=marker, who=who, off=off)
-            item = QListWidgetItem(description)
-            item.setToolTip(description)
-            lst.addItem(item)
-            widget = QWidget()
-            line = QHBoxLayout(widget)
-            line.setContentsMargins(8, 4, 8, 4)
-            title = QLabel(f"{fight} · {status}{off}")
-            title.setToolTip(description)
-            line.addWidget(title, 1)
-            combo = self._make_marker_combo(tok, width=150, unassigned=True)
-            combo.setAccessibleName(_("Marker for {status}").format(status=status))
-            combo.activated.connect(
-                lambda _index, row=row, combo=combo: self._on_automark_assign_marker(row, combo))
-            self._automark_rule_combos.append(combo)
-            line.addWidget(combo)
-            clear = QPushButton(_("Clear assignment"))
-            clear.clicked.connect(lambda _checked, row=row: self._clear_automark_rule_assignment(row))
-            line.addWidget(clear)
-            item.setSizeHint(widget.sizeHint())
-            lst.setItemWidget(item, widget)
-        if self._automark_rules:
-            lst.setCurrentRow(min(max(selected, 0), len(self._automark_rules) - 1))
-
-    def _on_automark_remove_rule(self) -> None:
-        lst = getattr(self, "_automark_rules_list", None)
-        if lst is None:
-            return
-        self._clear_automark_rule_assignment(lst.currentRow())
-
-    def _clear_automark_rule_assignment(self, row: int) -> None:
-        if 0 <= row < len(self._automark_rules):
-            self._automark_rules[row]["marker"] = ""
-            self._cancel_changed_rule_marks()
-            self._settings["automark_rules"] = self._automark_rules
-            self._save_settings()
-            self._refresh_automark_rules_list()
-            self._automark_rules_list.setCurrentRow(row)
-
-    def _on_automark_rule_selected(self, row: int) -> None:
-        combos = getattr(self, "_automark_rule_combos", [])
-        self._automark_assign_combo = combos[row] if 0 <= row < len(combos) else None
-
-    def _on_automark_assign_marker(self, row=None, combo=None) -> None:
-        lst = getattr(self, "_automark_rules_list", None)
-        if lst is None:
-            return
-        row = lst.currentRow() if row is None else row
-        combo = self._automark_assign_combo if combo is None else combo
-        if not (0 <= row < len(self._automark_rules)):
-            return
-        self._automark_rules[row]["marker"] = combo.currentData() or ""
-        self._cancel_changed_rule_marks()
-        self._settings["automark_rules"] = self._automark_rules
-        self._save_settings()
-        self._refresh_automark_rules_list()
-        lst.setCurrentRow(row)   # Preserve the rule when a refresh clears table selection.
 
     def _cancel_changed_rule_marks(self) -> None:
         self._automark_pending = [p for p in self._automark_pending

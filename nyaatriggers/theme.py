@@ -21,7 +21,6 @@ SUBTEXT0 = "#6a6a74"
 SUBTEXT_SOFT = "#b0b0be"   # Inactive navigation, kana and version labels
 
 OK       = "#a6e3a1"
-ERR      = "#f38ba8"
 MAUVE    = "#cba6f7"
 
 GRAD_FROM = ACCENT

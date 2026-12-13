@@ -21,9 +21,7 @@ from nyaatriggers.locale_util import N_
 
 try:
     from PyQt6.QtCore import QObject, pyqtSignal
-    _HAVE_QT = True
 except Exception:  # pragma: no cover
-    _HAVE_QT = False
 
     class QObject:
         def __init__(self, *a, **k):
@@ -419,22 +417,10 @@ class TelestoClient(QObject):
         self.request_stop()
         self.join_stopped(join_timeout)
 
-    def send_game_command(self, command: str, force: bool = False) -> bool:
-        """force bypasses the enabled setting."""
-        if not command:
-            return False
-        return self._enqueue(game_command_message(command), delay=True, force=force)
-
-    def mark(self, marker, target, force: bool = False) -> bool:
-        return self.send_game_command(mark_command(marker, target), force=force)
-
     def mark_self(self, marker, force: bool = False, *, actor_id=None,
                   delivery: MarkerDelivery | None = None) -> bool:
         return self._enqueue(game_command_message(mark_command(marker, "me")),
                              delay=True, force=force, actor=_actor_int(actor_id), delivery=delivery)
-
-    def mark_slot(self, marker, slot, force: bool = False) -> bool:
-        return self.mark(marker, int(slot), force=force)
 
     def mark_actor(self, actor_id, marker, force: bool = False, *,
                    delivery: MarkerDelivery | None = None) -> bool:
@@ -468,10 +454,6 @@ class TelestoClient(QObject):
             return None
         with self._lock:
             return self._slot_by_actor.get(aid)
-
-    def party_slot_count(self) -> int:
-        with self._lock:
-            return len(self._slot_by_actor)
 
     def clear_self(self, force: bool = False, *, actor_id=None,
                    delivery: MarkerDelivery | None = None) -> bool:

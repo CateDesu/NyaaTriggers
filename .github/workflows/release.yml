@@ -241,7 +241,6 @@ jobs:
       - name: Harvest Triggevent inventory seed
         continue-on-error: true
         run: |
-          sudo apt-get update && sudo apt-get install -y xvfb
           # Keep stdin open long enough for the engine to emit inventory.
           sleep 180 | xvfb-run -a -s "-screen 0 1024x768x24" \
             java -jar triggevent-core/target/triggevent-core.jar > engine.out 2> engine.err &
@@ -314,7 +313,7 @@ jobs:
         with:
           python-version: ${{ env.PYTHON_VERSION }}
 
-      # Keep dependency versions in sync with requirements.txt and the voice installers.
+      # Keep voice package pins aligned with install.py, nyaatriggers/tts.py and build-linux.
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip==26.2.2

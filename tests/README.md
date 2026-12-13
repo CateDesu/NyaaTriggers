@@ -86,10 +86,11 @@ Automarker checks use recorded encounter inputs and loopback Telesto endpoints:
 ```bash
 python3 -m tests test_automarker_pipeline test_gaze_replay
 python3 triggevent-core/test_automarkers.py
+python3 triggevent-core/test_native_automarkers.py
 python3 triggevent-core/test_automarker_bridge.py
 ```
 
-The two native checks require a built engine jar. They verify HTTP ordering,
+The three native checks require a built engine jar. They verify HTTP ordering,
 rejection, timeouts, lifecycle cancellation, native settings replay and exact
 party targets through the production bridge. The fork also checks UWU, DSR,
 TOP, UMAD and marker state with duplicate, missing and reordered inputs. Required

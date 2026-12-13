@@ -28,7 +28,7 @@ _CLOSE_TIMEOUT_MS = 2000
 class WSClient(QObject):
     log_line = pyqtSignal(str)          # raw pipe-delimited ACT log line
     combatants = pyqtSignal(dict)       # me/list combatant snapshot with positions and HP
-    party_jobs = pyqtSignal(dict)       # actor_id_int -> job_int from PartyChanged, decimal job ids
+    party_jobs = pyqtSignal(dict)       # actor_id_int to job_int from PartyChanged, decimal job ids
     zone_changed = pyqtSignal(int, str)     # zoneId and zoneName from ChangeZone
     primary_player = pyqtSignal(int, str)   # charID and charName from ChangePrimaryPlayer
     raw_message = pyqtSignal(str)       # every raw WS text message for recordings
@@ -42,7 +42,7 @@ class WSClient(QObject):
         self._auto_reconnect = False
         self._reopen_on_disconnect = False   # connect_to over a live socket means reopen once closed
         self._player_id = 0             # tracked from ChangePrimaryPlayer, for combatant "me"
-        self._party_types: dict = {}    # combatant_id -> 1 party, 2 alliance, from PartyChanged
+        self._party_types: dict = {}    # combatant_id to 1 party or 2 alliance, from PartyChanged
         self._error_reported = False
         self._state_cache: dict = {}
         self._combatant_sequence = 0

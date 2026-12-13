@@ -841,7 +841,6 @@ class EnginesMixin(CustomTriggeventMixin, TriggernometryEditorMixin, TriggerConv
             return
         if not isinstance(meta, list) or not meta:
             return
-        self._cactbot_triggers_meta = meta
         self._engine_inventory = [e for e in self._engine_inventory if e.get("source") != "cactbot"]
         for entry in meta:
             if not isinstance(entry, dict):

@@ -11,7 +11,7 @@ from nyaatriggers.drop_log import log_drop
 try:
     import regex as _regex_mod
     _HAVE_REGEX = True
-except ImportError:  # pragma: no cover - optional dependency
+except ImportError:  # pragma: no cover
     _regex_mod = None
     _HAVE_REGEX = False
 
@@ -19,12 +19,12 @@ _MATCH_TIMEOUT = 0.5
 
 # Ability and status lines store IDs and actors in different columns.
 _ABILITY_IDX: dict[str, int] = {
-    "20": 5,   # NetworkStartsCasting  - ability name
+    "20": 5,   # NetworkStartsCasting, ability name
     "21": 5,   # NetworkAbility
     "22": 5,   # NetworkAOEAbility
     "23": 5,   # NetworkCancelAbility
-    "26": 3,   # GainsEffect           - effect name
-    "30": 3,   # LosesEffect           - effect name
+    "26": 3,   # GainsEffect, effect name
+    "30": 3,   # LosesEffect, effect name
 }
 
 _ID_IDX: dict[str, int] = {

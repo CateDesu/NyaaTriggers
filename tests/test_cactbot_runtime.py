@@ -220,7 +220,7 @@ class CactbotRuntimeTests(unittest.TestCase):
             window.Options = {DisabledTriggers: {}, Triggers: []};
         """)
         run(_HARVEST_JS)
-        # First poll sees no webpackChunkcactbot; second sees an unhooked plain array.
+        # First poll sees no webpackChunkcactbot, second sees an unhooked plain array.
         run("""
             window.webpackChunkcactbot = [[[12], {77: function() {}}]];
             pending.splice(0).forEach(function(cb) { cb(); });
@@ -277,7 +277,7 @@ class CactbotRuntimeTests(unittest.TestCase):
             chunks.push([[1], {10: function(m, e) { e.app = true; }}]);
         """)
         run(_HARVEST_JS)
-        # Chunk 2 arrives after initial poll (which already saw User trigger and non-trigger chunk 1).
+        # Chunk 2 arrives after initial poll, which already saw User trigger and non-trigger chunk 1.
         run("""
             window.webpackChunkcactbot.push([[2], {77: function(m, e) {
                 e.default = {'a.ts': {id: 'Set A', zoneId: 500, triggers: [{id: 'Trigger A'}]}};

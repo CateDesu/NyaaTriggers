@@ -6,7 +6,6 @@ import base64
 import json
 import math
 import re
-import socket
 import threading
 import time
 import urllib.error
@@ -14,7 +13,7 @@ import urllib.request
 
 from nyaatriggers.drop_log import log_drop
 from nyaatriggers.game_locale import unique_zone_name, zone_names
-from nyaatriggers.http_fetch import open_response
+from nyaatriggers.http_fetch import _unblock_reader, open_response
 
 TOKEN_URL = "https://www.fflogs.com/oauth/token"
 API_URL = "https://www.fflogs.com/api/v2/client"
@@ -25,14 +24,6 @@ _READ_STALL_S = 15
 _RESPONSE_DEADLINE_S = 60
 _DIFFICULTY = re.compile(r"\b(chaotic|easy|extreme|hard|savage|ultimate|unreal)\b")
 _ZONE_WORD = re.compile(r"[^\W_]+(?:-[^\W_]+)*")
-
-
-def _unblock_reader(resp) -> None:
-    """Wake the reader without waiting for its buffer lock."""
-    try:
-        resp.fp.raw._sock.shutdown(socket.SHUT_RDWR)
-    except Exception:  # noqa: BLE001
-        pass
 
 
 _ZONES_QUERY = "query { worldData { zones { id name } } }"

@@ -376,7 +376,7 @@ class CactbotReader(QObject):
         self._bridge.relay.connect(self._on_message)
         self._channel = QWebChannel(self._page)
         self._channel.registerObject("harvester", self._bridge)
-        self._page.setWebChannel(self._channel)   # transport -> MainWorld
+        self._page.setWebChannel(self._channel)   # transport to MainWorld
 
         # Seed disabled triggers before cactbot loads.
         self._disabled = {str(t) for t in (disabled_triggers or [])}

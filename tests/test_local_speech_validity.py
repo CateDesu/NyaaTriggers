@@ -223,7 +223,6 @@ class LocalSpeechTests(unittest.TestCase):
         case.connect()
         w._local_enabled = True
 
-        # 1. Sound-only and paired TTS+sound triggers share SpeechToken validity.
         sound_trig = Trigger(id='snd', enabled=True, tts_text='', sound_file='ding.wav')
         keep_trig = Trigger(id='keep', enabled=True, tts_text='Stay', sound_file='keep.wav')
         w._triggers = [sound_trig, keep_trig]

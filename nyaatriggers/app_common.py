@@ -17,7 +17,6 @@ from nyaatriggers.drop_log import log_drop as log_drop
 from nyaatriggers.game_locale import resolve_zone_metadata as _resolve_zone_metadata
 from nyaatriggers.game_locale import zone_identity_changed as zone_identity_changed, zone_names
 from nyaatriggers.locale_util import N_
-from nyaatriggers.umad_chains import canon_status_key as _canon_status
 
 
 _BUNDLE_DIR = bundle_root()
@@ -450,7 +449,7 @@ _PIPER_VOICES_URL = "https://rhasspy.github.io/piper-samples/"
 DEFAULT_TELESTO_URI = "http://localhost:45678/"
 
 # Both effects must be on one player. Enabled UMAD controllers take priority for their statuses.
-# UMAD preset rules start unassigned. Status evidence is in docs/UMAD-DEBUFFS.md.
+# Status evidence is in docs/UMAD-DEBUFFS.md.
 _UMAD_FIGHT_TAG = "UMAD"
 _UMAD_FIGHT_TAG_CF = _UMAD_FIGHT_TAG.casefold()
 _UMAD_AUTOMARK_PRESET: "list[tuple[str, str]]" = [
@@ -466,10 +465,6 @@ _UMAD_AUTOMARK_PRESET: "list[tuple[str, str]]" = [
     ("566",  "Beyond Death - real: must take lethal / fake: avoid lethal"),
     ("1C6",  "Allagan Field - real: avoid lethal / fake: must take lethal"),
 ]
-
-_UMAD_STATUS_LABELS: "dict[str, str]" = {
-    _canon_status(h): label for h, label in _UMAD_AUTOMARK_PRESET
-}
 
 # Fight tags must match triggers.json.
 _FIGHT_TREE = [
@@ -542,8 +537,8 @@ _TREE_FIGHTS = {fight for _cat, _exps in _FIGHT_TREE
                 for _exp, _fights in _exps for fight in _fights}
 
 
-# Unprefixed hex needs a digit and at least four characters so names like Face survive.
 _UNKNOWN_NAME_RE = re.compile(r"^\s*unknown_[0-9a-f]+\s*$", re.IGNORECASE)
+# Unprefixed hex needs a digit and at least four characters so names like Face survive.
 _BARE_HEX_RE     = re.compile(r"^\s*(0x[0-9a-f]+|(?=[0-9a-f]*[0-9])[0-9a-f]{4,})\s*$", re.IGNORECASE)
 # These Dancing Mad basic attacks have no name in the game data.
 _ABILITY_NAME_FALLBACKS = {0xC250: "Attack", 0xC252: "Attack"}

@@ -120,7 +120,6 @@ def _log(msg: str) -> None:
     if p is None:
         return
     try:
-        import time
         with _LOG_LOCK:
             if should_rotate(p):
                 rotate_one_generation(p)

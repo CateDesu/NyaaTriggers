@@ -620,7 +620,7 @@ class SessionUiTests(unittest.TestCase):
         return window
 
     def test_named_profile_and_default_survive_restart(self):
-        trigger, profile = self.saved_profile()
+        _trigger, profile = self.saved_profile()
         self.window._refresh_profiles(profile["id"])
         self.window._profile_apply.click()
         window = self.restart_profile_window()

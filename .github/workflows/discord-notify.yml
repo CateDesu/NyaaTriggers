@@ -32,7 +32,7 @@ jobs:
           COMMIT_URL: ${{ github.event.head_commit.url }}
         run: |
           if [ -z "$DISCORD_WEBHOOK" ]; then
-            echo "DISCORD_WEBHOOK secret not set — skipping."
+            echo "DISCORD_WEBHOOK secret not set, skipping."
             exit 0
           fi
           python3 .github/discord_notify.py

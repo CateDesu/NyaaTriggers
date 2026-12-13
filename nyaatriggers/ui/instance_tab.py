@@ -121,9 +121,6 @@ class InstanceTabMixin:
             return label
         return _("◉  Instance unknown (connected mid-duty) - callouts are not zone-filtered")
 
-    def _zone_matches(self, rx) -> bool:
-        return any(_safe_search(rx, z) for z in self._zone_aliases if z)
-
     def _trigger_zone_matches(self, trigger: Trigger) -> bool:
         if (not trigger.zone_regex or not self._zone_aliases
                 or getattr(self, "_awaiting_zone_metadata", False)):
@@ -131,8 +128,7 @@ class InstanceTabMixin:
         return _zone_pattern_matches(trigger.zone_regex, tuple(self._zone_aliases))
 
     def _apply_zone(self, zone: str, zone_id: int = 0, *, raw_zone: bool = False) -> None:
-        """Reset on raw zone boundaries while preserving repeated zone metadata.
-        """
+        """Reset on raw zone boundaries while preserving repeated zone metadata."""
         track_zone = getattr(self, "_track_activity_zone", None)
         if track_zone is not None:
             track_zone(zone, zone_id)

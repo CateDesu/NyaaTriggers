@@ -73,7 +73,7 @@ class Release:
     version: str                         # tag with a leading "v" stripped
     html_url: str
     body: str = ""
-    assets: dict[str, str] = field(default_factory=dict)   # asset name -> URL
+    assets: dict[str, str] = field(default_factory=dict)   # asset name to URL
 
 
 

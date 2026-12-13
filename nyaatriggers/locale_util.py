@@ -105,10 +105,6 @@ def _load_catalog(loc: str) -> dict[str, str]:
     return catalog
 
 
-def reload_catalogs() -> None:
-    _catalogs.clear()
-
-
 def _(key: str) -> str:
     """Translate using the cached catalog, falling back to the source string."""
     if not isinstance(key, str):

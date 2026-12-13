@@ -9,6 +9,7 @@ Setup, controls, and troubleshooting for NyaaTriggers. See the [README](../READM
 - [Triggers tab](#triggers-tab)
 - [Engine triggers](#engine-triggers)
 - [Triggevent Engine](#triggevent-engine)
+- [Custom Triggevent callouts](#custom-triggevent-callouts)
 - [Triggernometry engine](#triggernometry-engine-wip)
 - [Current Instance tab](#current-instance-tab)
 - [DPS tab](#dps-tab)
@@ -113,7 +114,9 @@ Windows and Linux release builds bundle the Python dependencies and English Pipe
 | Audio backend | `aplay` via `alsa-utils` |
 | websockets | The overlay needs the synchronous client API. Debian / Ubuntu setup installs the pinned version from `requirements.txt` into `.venv` because older distribution packages lack it. |
 | PyQt6-WebEngine | Optional for cactbot in source runs. Use `sudo pacman -S python-pyqt6-webengine` or `pip install PyQt6-WebEngine`. Releases bundle it. |
+| regex | Bounded matching for user patterns (`regex==2026.7.19` in `requirements.txt`). Installed by `setup.sh`; manually use `sudo pacman -S python-regex` / `sudo apt install python3-regex` / `pip install regex`. |
 | packaging | Checks dependency versions during source updates. Installed by `setup.sh`; manually use `sudo pacman -S python-packaging` / `sudo apt install python3-packaging` / `pip install packaging`. |
+| defusedxml | Safely parses Triggernometry XML packs (`defusedxml==0.7.1` in `requirements.txt`). Installed by `setup.sh`; manually use `sudo pacman -S python-defusedxml` / `sudo apt install python3-defusedxml` / `pip install defusedxml`. |
 
 ---
 
@@ -177,7 +180,7 @@ Patterns that require columns beyond the supported source and target fields stay
 
 **Callout delay.** The editor can wait before speaking, starting from the matching event or the final follow-up step. Wipes, zone changes, disconnects, and disabling the trigger or local callouts cancel pending delays. Reapply warnings use their own expiry timer instead.
 
-**Add.** Choose **Local trigger** for the existing editor, or **Triggevent callout** for the [sequence builder](#custom-triggevent-callouts).
+**Add.** Choose **Local trigger** for the existing editor, **Triggevent callout** for the [sequence builder](#custom-triggevent-callouts), **Triggernometry trigger** to create a native XML pack, or **Edit Triggernometry pack** to edit an existing [Triggernometry pack](#triggernometry-engine-wip).
 
 **Tree menu.** Right-click to create, rename, or delete Unsorted folders and subfolders. **New folder for a fight...** opens a searchable Savage, Ultimate, and Extreme picker. Deletion confirms how many triggers it will remove, including subfolders.
 
@@ -471,8 +474,10 @@ The local connection is automatic and ports must match. Start the game and progr
 | Applies to | For types 26 and 30. **You**, the default, matches effects on you. **Target - you applied it** matches effects you applied, such as Death's Design, with `{target}` naming the recipient. **Anyone** removes the source and target filter. |
 | Reapply warning | For **GainsEffect (26)**, seconds before expiry to speak. Refreshing the effect re-arms the reminder. Early loss, zone changes, and instance resets cancel it. `0` speaks on application. **Cooldown** sets the minimum gap between reminders across targets, preventing repeated calls for an AoE DoT. |
 | Stacks | For status effects, types 26/30: fire only when the stack count is within a min/max window. Pairs with `{count}`. |
+| Duration | For **GainsEffect (26)**, optional `min` and `max` status duration in seconds (`0 = any`) for ordered-timer mechanics. |
 | Alert Sound | Path to a `.wav` file played on trigger. Can be used alongside or instead of TTS. Place sounds in the `sounds/` folder. |
-| Cooldown | Minimum seconds between firings per source entity. |
+| Cooldown | Minimum seconds between firings per source entity. Check **Share cooldown across sources** to apply one cooldown across all source entities instead. |
+| Callout delay | Seconds to wait before speaking after the event or final follow-up step matches. Reapply warnings use their own timer instead. |
 | Fight Tag | Links the trigger to a sidebar entry, e.g. `M4S`. Use the **Pick…** button to choose from the catalog. Leave blank to show under General. |
 | Zone Regex | Restricts the trigger to zones whose name matches this pattern. A live dot shows whether your current zone matches as you type. |
 | Speed | Speech rate multiplier, 1.0 = normal and 2.0 = twice as fast. |
@@ -496,7 +501,7 @@ Under **Settings - Data**:
 
 - **Update Triggers** refreshes bundled definitions from GitHub while preserving local changes.
 - **Restore from Repo** downloads the bundled set again for repair.
-- **Save log…** exports the captured combat feed for debugging.
+- **Save combat log…** exports the captured combat feed for debugging.
 - **Export** / **Import** transfers local triggers and folders. Import replaces the current local set.
 
 ---
